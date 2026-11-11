@@ -1571,14 +1571,14 @@ public:
 
         const std::pmr::string                            endOfStream = static_cast<std::pmr::string>(gr::tag::END_OF_STREAM);
         std::vector<const Tag*>                           seen;
-        std::vector<std::pair<std::size_t, property_map>> remaining; // input index and forwarded map
+        std::vector<std::pair<std::size_t, property_map>> remaining; // distance from the input's read position and forwarded map
         for_each_reader_span(
             [&](auto& in) {
                 if (!in.isSync || !in.isConnected) {
                     return;
                 }
                 for (const Tag& tag : in.rawTags) {
-                    if (tag.index < in.streamIndex) { // deferred out of a chunk before the read position
+                    if (detail::streamDistance(tag.index, in.streamIndex) < 0) { // deferred out of a chunk before the read position
                         continue;
                     }
                     if constexpr (kDedup) {
@@ -1590,7 +1590,7 @@ public:
                     property_map forwarded = filterAndSubstituteTag(tag.map);
                     forwarded.erase(endOfStream);
                     if (!forwarded.empty()) {
-                        remaining.emplace_back(tag.index, std::move(forwarded));
+                        remaining.emplace_back(tag.index - in.streamIndex, std::move(forwarded));
                     }
                 }
             },
@@ -1604,10 +1604,11 @@ public:
 
     /// forward the tags a stream leaves at or past each input's read position to the end-of-stream index
     ///
-    /// The tags reach as far as the first end-of-stream tag on any synchronous input. Their settings and port meta
-    /// information are applied first, as the ordinary path applies a chunk's tags before it forwards them. The
-    /// settings the block's applySettings() forwards for them leave after them, with any forwarded settings no earlier
-    /// call published. A block with a forwardTags() override is handed them there: the call passes processedIn 0, input
+    /// The tags reach as far as the first end-of-stream tag on any synchronous input. That end lies the same number of
+    /// samples past each synchronous input's read position. Their settings and port meta information are applied first,
+    /// as the ordinary path applies a chunk's tags before it forwards them. The settings the block's applySettings()
+    /// forwards for them leave after them, with any forwarded settings no earlier call published. A block with a
+    /// forwardTags() override is handed them there: the call passes processedIn 0, input
     /// spans of no samples whose tags() holds each such tag at a relative index of 0 or more, and output spans of no
     /// samples on which offset 0 is the end-of-stream index. tags() also holds, at a negative index, tags behind the
     /// read position that no span retired, which an override must skip. The input's own end-of-stream tag is among
@@ -1617,20 +1618,20 @@ public:
     /// it when the call applied those settings before it was sized and no epilogue has moved the read position since.
     void forwardTagsAtEndOfStream(bool firstSampleSettingsApplied = false) {
         if constexpr (traits::block::stream_input_ports<Derived>::size > 0 && traits::block::stream_output_ports<Derived>::size > 0) {
-            std::size_t endIndex = std::numeric_limits<std::size_t>::max();
+            std::size_t nToEnd = std::numeric_limits<std::size_t>::max(); // the fewest samples to an end_of_stream tag
             for_each_port(
-                [&endIndex]<PortLike TPort>(TPort& port) {
+                [&nToEnd]<PortLike TPort>(TPort& port) {
                     if constexpr (std::remove_cvref_t<TPort>::kIsSynch) {
                         if (port.isConnected()) {
                             if (const std::optional<std::size_t> toEnd = samples_to_eos_tag(port); toEnd.has_value()) {
-                                endIndex = std::min(endIndex, port.streamReader().position() + *toEnd);
+                                nToEnd = std::min(nToEnd, *toEnd);
                             }
                         }
                     }
                 },
                 inputPorts<PortType::STREAM>(&self()));
 
-            auto endIn  = prepareStreams<true>(inputPorts<PortType::STREAM>(&self()), endIndex);
+            auto endIn  = prepareStreams<true>(inputPorts<PortType::STREAM>(&self()), nToEnd);
             auto endOut = prepareStreams(outputPorts<PortType::STREAM>(&self()), 0UZ);
 
             const std::pmr::string endOfStream = static_cast<std::pmr::string>(gr::tag::END_OF_STREAM);
@@ -1640,7 +1641,7 @@ public:
                         return;
                     }
                     for (const Tag& tag : span.rawTags) {
-                        if (tag.index < span.streamIndex) {
+                        if (detail::streamDistance(tag.index, span.streamIndex) < 0) {
                             continue;
                         }
                         property_map map = tag.map;
@@ -1648,7 +1649,7 @@ public:
                         if (map.empty()) {
                             continue;
                         }
-                        if (!firstSampleSettingsApplied || tag.index > span.streamIndex) {
+                        if (!firstSampleSettingsApplied || detail::streamDistance(tag.index, span.streamIndex) > 0) {
                             std::ignore = _settings.tagEnters(map);
                         }
                         if (const auto res = port.metaInfo.updateFromTag(map); !res.has_value()) {
@@ -1754,8 +1755,8 @@ public:
 private:
     /// the spans prepareStreams() builds, with the input tag window named by the caller
     ///
-    /// With kRemainingTags, each input span holds no samples, and a synchronous one holds every tag its ring holds at
-    /// an index up to nSyncSamples. nSyncSamples is then the last stream index and not a sample count.
+    /// With kRemainingTags, each input span holds no samples, and a synchronous one holds every tag its ring holds
+    /// up to nSyncSamples samples past its read position.
     template<bool kRetireOnlyFirstTag, bool kRemainingTags = false>
     constexpr static auto prepareStreamsRetiring(auto ports, std::size_t nSyncSamples) {
         return meta::tuple_transform(
@@ -2080,7 +2081,7 @@ public:
                 }
                 if (eosTagIt != tagData.end()) {
                     result.nextEosTag = std::min(result.nextEosTag, eosTagIt->index - readPosition);
-                    holdsSamples      = holdsSamples || eosTagIt->index > readPosition;
+                    holdsSamples      = holdsSamples || eosTagIt->index - readPosition > 0UZ;
                 } else {
                     hasInputStillToCome = true;
                 }
@@ -2736,7 +2737,7 @@ public:
                             RandomAccessReaderSpanLike auto tagData = port.tagReader().get();
                             std::ignore                             = tagData.consume(0UZ);
                             const std::size_t readPosition          = port.streamReader().position();
-                            visit(readPosition, tagData | std::views::take_while([readPosition](const Tag& tag) { return tag.index <= readPosition; }));
+                            visit(readPosition, tagData | std::views::take_while([readPosition](const Tag& tag) { return detail::streamDistance(tag.index, readPosition) <= 0; }));
                         }
                     }
                 },
@@ -2793,8 +2794,8 @@ public:
 
     /// publish forwardParams at the head of the span, but never before a tag already placed in it: the span's order check forbids that
     static void publishForwardParams(OutputSpanLike auto& outSpan, const property_map& forwardParams) {
-        const std::size_t lastIndex = outSpan.tagsPublished > 0UZ ? outSpan.tags[outSpan.tagsPublished - 1UZ].index : 0UZ;
-        outSpan.publishTag(forwardParams, lastIndex > outSpan.streamIndex ? lastIndex - outSpan.streamIndex : 0UZ);
+        const std::size_t lastOffset = outSpan.tagsPublished > 0UZ ? outSpan.tags[outSpan.tagsPublished - 1UZ].index - outSpan.streamIndex : 0UZ;
+        outSpan.publishTag(forwardParams, lastOffset);
     }
 
     /// publish tags and samples, consume inputs, handle EOS
@@ -3037,9 +3038,11 @@ public:
                 // output's tag ring in index order
                 for_each_writer_span(
                     [](auto& out) {
-                        const std::size_t endIndex = out.streamIndex + out.nRequestedSamplesToPublish();
+                        const std::size_t nPublished = out.nRequestedSamplesToPublish();
                         for (std::size_t i = 0UZ; i < out.tagsPublished; ++i) {
-                            out.tags[i].index = std::min(out.tags[i].index, endIndex);
+                            if (out.tags[i].index - out.streamIndex > nPublished) {
+                                out.tags[i].index = out.streamIndex + nPublished;
+                            }
                         }
                     },
                     epilogueOut);

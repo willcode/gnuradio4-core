@@ -28,6 +28,7 @@
 #include "DataSet.hpp"
 #include "Message.hpp"
 #include "SegmentedBuffer.hpp"
+#include "Sequence.hpp"
 #include "Tag.hpp"
 #include "annotated.hpp"
 
@@ -46,6 +47,12 @@ enum class PortType {
 enum class PortSync { SYNCHRONOUS, ASYNCHRONOUS };
 
 using PairRelIndexMapRef = std::pair<std::ptrdiff_t, std::reference_wrapper<const property_map>>;
+
+namespace detail {
+/// true when the stream index `index` lies before the sample `nSamples` counted from `base`, and for every index behind
+/// `base`
+[[nodiscard]] constexpr bool isBeforeSample(std::size_t index, std::size_t base, std::size_t nSamples) noexcept { return std::cmp_less(streamDistance(index, base), nSamples); }
+} // namespace detail
 
 struct ToPairRelIndexMapRef {
     std::size_t        streamIndex{};
@@ -648,10 +655,10 @@ struct Port {
               rawTags(getTagsInRange(nSamples_, tagReader, reader.position())),                                   //
               streamIndex{reader.position()}, isConnected(connected), isSync(sync) {}
 
-        /// no samples, and every tag the ring holds at an index up to lastIndex: a tag at or past the read position
-        /// sits at a relative index of zero or more
-        InputSpan(ReaderType& reader, TagReaderType& tagReader, std::size_t lastIndex, bool connected, bool sync) //
-            : ReaderSpanType<spanReleasePolicy>(reader.template get<spanReleasePolicy>(0UZ)), rawTags(getTagsUpTo(lastIndex, tagReader)), streamIndex{reader.position()}, isConnected(connected), isSync(sync) {}
+        /// no samples, and every tag the ring holds up to nSamplesToEnd samples past the read position: a tag at
+        /// or past the read position sits at a relative index of zero or more
+        InputSpan(ReaderType& reader, TagReaderType& tagReader, std::size_t nSamplesToEnd, bool connected, bool sync) //
+            : ReaderSpanType<spanReleasePolicy>(reader.template get<spanReleasePolicy>(0UZ)), rawTags(getTagsUpTo(nSamplesToEnd, tagReader, reader.position())), streamIndex{reader.position()}, isConnected(connected), isSync(sync) {}
 
         InputSpan(const InputSpan&)                = delete;
         InputSpan& operator=(const InputSpan&)     = delete;
@@ -686,16 +693,15 @@ struct Port {
         [[nodiscard]] auto tags() { return std::views::transform(rawTags, ToPairRelIndexMapRef{streamIndex}); }
 
         [[nodiscard]] auto tags(std::size_t untilLocalIndex) {
-            const std::size_t untilIndex = streamIndex + untilLocalIndex;
-            // Note: Use lower_bound + subrange over take_while
+            // Note: Use partition_point + subrange over take_while
             // take_while downgrades to input_range, but AdjacentDeduplicateView (and chunk_by) needs a forward_range.
-            auto last        = std::ranges::lower_bound(rawTags, untilIndex, std::ranges::less{}, &Tag::index); // First element with index >= untilIndex
+            auto last        = std::ranges::partition_point(rawTags, [this, untilLocalIndex](const Tag& tag) { return detail::isBeforeSample(tag.index, streamIndex, untilLocalIndex); }); // first tag at or past untilLocalIndex
             auto prefixRange = std::ranges::subrange(std::ranges::begin(rawTags), last);
             return prefixRange | std::views::transform(ToPairRelIndexMapRef{streamIndex});
         }
 
         void consumeTags(std::size_t untilLocalIndex) {
-            std::size_t tagsToConsume = static_cast<std::size_t>(std::ranges::count_if(rawTags | std::views::take_while([untilLocalIndex, this](auto& t) { return t.index < streamIndex + untilLocalIndex; }), [](auto /*v*/) { return true; }));
+            std::size_t tagsToConsume = static_cast<std::size_t>(std::ranges::count_if(rawTags | std::views::take_while([untilLocalIndex, this](auto& t) { return detail::isBeforeSample(t.index, streamIndex, untilLocalIndex); }), [](auto /*v*/) { return true; }));
             std::ignore               = rawTags.tryConsume(tagsToConsume);
         }
 
@@ -708,14 +714,16 @@ struct Port {
                 return reader.get(0UZ);
             }
             const auto tags = reader.get(nAvailableTags);
-            const auto it   = std::ranges::find_if_not(tags, [nSamples, currentStreamOffset](const auto& tag) { return tag.index < currentStreamOffset + nSamples; });
+            const auto it   = std::ranges::find_if_not(tags, [nSamples, currentStreamOffset](const auto& tag) { return detail::isBeforeSample(tag.index, currentStreamOffset, nSamples); });
             const auto n    = static_cast<std::size_t>(std::distance(tags.begin(), it));
             return reader.get(n);
         }
 
-        auto getTagsUpTo(std::size_t lastIndex, TagReaderType& reader) {
-            const auto tags = reader.get(reader.available());
-            const auto it   = std::ranges::find_if(tags, [lastIndex](const auto& tag) { return tag.index > lastIndex; });
+        /// every tag behind readPosition, and every tag from readPosition up to nSamplesToEnd samples past it
+        auto getTagsUpTo(std::size_t nSamplesToEnd, TagReaderType& reader, std::size_t readPosition) {
+            const auto tags      = reader.get(reader.available());
+            const auto isPastEnd = [readPosition, nSamplesToEnd](const Tag& tag) { return detail::streamDistance(tag.index, readPosition) >= 0 && tag.index - readPosition > nSamplesToEnd; };
+            const auto it        = std::ranges::find_if(tags, isPastEnd);
             return reader.get(static_cast<std::size_t>(std::distance(tags.begin(), it)));
         }
     }; // end of InputSpan
@@ -815,7 +823,7 @@ struct Port {
 #ifndef NDEBUG
             if (tagsPublished > 0) {
                 auto& lastTag = tags[tagsPublished - 1];
-                if (lastTag.index > index) { // check the order of published Tags.index
+                if (lastTag.index - streamIndex > tagOffset) { // check the order of published Tags.index
                     std::println(stderr, "Tag indices are not in the correct order, tagsPublished:{}, lastTag.index:{}, index:{}", tagsPublished, lastTag.index, index);
                     std::abort();
                 }
@@ -1195,13 +1203,13 @@ public:
         return InputSpan<spanReleasePolicy, consumeOnlyFirstTag>(nSamples, streamReader(), tagReader(), this->isConnected(), this->isSynchronous());
     }
 
-    /// a span of no samples whose tags() holds every tag left in the ring at an index up to lastIndex, those at or past
-    /// the read position included
+    /// a span of no samples whose tags() holds every tag left in the ring up to nSamplesToEnd samples past the read
+    /// position, those behind it included
     template<SpanReleasePolicy spanReleasePolicy, bool consumeOnlyFirstTag = false>
-    InputSpan<spanReleasePolicy, consumeOnlyFirstTag> getRemainingTags(std::size_t lastIndex = std::numeric_limits<std::size_t>::max())
+    InputSpan<spanReleasePolicy, consumeOnlyFirstTag> getRemainingTags(std::size_t nSamplesToEnd = std::numeric_limits<std::size_t>::max())
     requires(kIsInput)
     {
-        return InputSpan<spanReleasePolicy, consumeOnlyFirstTag>(streamReader(), tagReader(), lastIndex, this->isConnected(), this->isSynchronous());
+        return InputSpan<spanReleasePolicy, consumeOnlyFirstTag>(streamReader(), tagReader(), nSamplesToEnd, this->isConnected(), this->isSynchronous());
     }
 
     template<SpanReleasePolicy spanReleasePolicy>
@@ -1642,9 +1650,9 @@ template<typename T>
 concept TagPredicate = requires(const T& t, const Tag& tag, std::size_t readPosition) {
     { t(tag, readPosition) } -> std::convertible_to<bool>;
 };
-inline constexpr TagPredicate auto defaultTagMatcher    = [](const Tag& tag, std::size_t readPosition) noexcept { return tag.index >= readPosition; };
+inline constexpr TagPredicate auto defaultTagMatcher    = [](const Tag& tag, std::size_t readPosition) noexcept { return streamDistance(tag.index, readPosition) >= 0; };
 inline constexpr TagPredicate auto defaultEOSTagMatcher = [](const Tag& tag, std::size_t readPosition) noexcept {
-    if (tag.index < readPosition) {
+    if (streamDistance(tag.index, readPosition) < 0) {
         return false;
     }
     auto& map        = tag.map;
@@ -1668,7 +1676,8 @@ inline constexpr std::optional<std::size_t> nSamplesToNextTagConditional(PortLik
     // at least one tag is present -> if tag is not on the first tag position read up to the tag position
     const auto firstMatchingTag = std::ranges::find_if(tagData, [&](const auto& tag) { return predicate(tag, readPosition + readOffset); });
     if (firstMatchingTag != tagData.end()) {
-        return static_cast<std::size_t>(std::max(firstMatchingTag->index - readPosition, std::size_t(0))); // Tags in the past will have a negative distance -> deliberately map them to '0'
+        const std::ptrdiff_t distance = detail::streamDistance(firstMatchingTag->index, readPosition);
+        return distance > 0 ? static_cast<std::size_t>(distance) : 0UZ; // a matched tag behind the read position is due at once
     } else {
         return std::nullopt;
     }

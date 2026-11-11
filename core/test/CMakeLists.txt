@@ -64,6 +64,7 @@ set(_CORE_TESTS
     qa_RecipeParameters
     qa_TagForwarding
     qa_TagStore
+    qa_TagIndexWrap
     qa_TagPropagation
     qa_Tensor
     qa_TriggerMatcher

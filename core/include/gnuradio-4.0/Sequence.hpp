@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -27,6 +28,12 @@ struct SequenceWaitSlot {
     std::mutex              mutex;
     std::condition_variable changed;
 };
+
+/// the signed distance from the stream index `base` to the stream index `index`, negative for an index behind `base`
+///
+/// A stream index counts in std::size_t and wraps where std::size_t has 32 bits. The distance stays exact across the
+/// wrap while its magnitude is below 2^31.
+[[nodiscard]] constexpr std::ptrdiff_t streamDistance(std::size_t index, std::size_t base) noexcept { return static_cast<std::ptrdiff_t>(index - base); }
 } // namespace detail
 
 /**
