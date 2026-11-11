@@ -113,7 +113,7 @@ private:
         if (_snapshotReadSequences->empty()) {
             return _reserveCursor; // no readers: nothing gates the writer, published samples are discarded
         }
-        return detail::getMinimumSequence(*_snapshotReadSequences);
+        return detail::getSequenceFurthestBehind(*_snapshotReadSequences, _reserveCursor);
     }
 };
 

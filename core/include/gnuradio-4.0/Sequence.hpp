@@ -204,6 +204,22 @@ inline std::size_t getMinimumSequence(const std::vector<std::shared_ptr<Sequence
     return minimum;
 }
 
+/// the value of `sequences` furthest behind `cursor`, or `cursor` when none lies behind it
+///
+/// Each sequence is read once. The signed distance back from `cursor` orders the values, and it stays exact across the
+/// wrap of std::size_t while it is below 2^31. A value ahead of `cursor` is never the result. For sequences that only
+/// advance, the result lies at or behind each of their values when the call returns.
+inline std::size_t getSequenceFurthestBehind(const std::vector<std::shared_ptr<Sequence>>& sequences, std::size_t cursor) noexcept {
+    std::size_t furthest = cursor;
+    for (const auto& s : sequences) {
+        const std::size_t v = s->value();
+        if (streamDistance(cursor, v) > streamDistance(cursor, furthest)) {
+            furthest = v;
+        }
+    }
+    return furthest;
+}
+
 // TODO: Revisit this code once libc++ adds support for `std::atomic<std::shared_ptr<std::vector<std::shared_ptr<Sequence>>>>`.
 // Currently, suppressing deprecation warnings for `std::atomic_load_explicit` and `std::atomic_compare_exchange_weak` methods.
 // Note: While `std::atomic<std::shared_ptr<std::vector<std::shared_ptr<Sequence>>>>` is compatible with GCC, it is not yet supported by libc++.

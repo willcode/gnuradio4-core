@@ -1655,15 +1655,15 @@ const boost::ut::suite<"SingleProducerStrategy"> _singleProducerStrategy = [] {
     using gr::CircularBuffer;
     using gr::ProducerType;
 
-    "single - non-power-of-two wrap + partial publish + monotonic cursor"_test = [] {
+    "single - wrap of a ring asked for 750 slots + partial publish + monotonic cursor"_test = [] {
         using namespace boost::ut;
         using gr::ProducerType;
         using Buffer                 = gr::CircularBuffer<int, std::dynamic_extent, ProducerType::Single>;
-        constexpr std::size_t reqCap = 750; // non-power-of two
+        constexpr std::size_t reqCap = 750;
         Buffer                buf(reqCap, std::pmr::polymorphic_allocator<int>{});
 
         expect(ge(buf.size(), reqCap));
-        expect(!std::has_single_bit(buf.size()));
+        expect(eq(std::has_single_bit(buf.size()), std::numeric_limits<std::size_t>::digits < 64)) << "the size rounds to a power of two only where std::size_t has 32 bits";
 
         auto writer = buf.new_writer();
         auto reader = buf.new_reader();

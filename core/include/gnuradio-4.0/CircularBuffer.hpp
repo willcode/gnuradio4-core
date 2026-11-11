@@ -17,6 +17,7 @@ using polymorphic_allocator = std::experimental::pmr::polymorphic_allocator<T>;
 #include <cassert> // to assert if compiled for debugging
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <ranges>
 #include <span>
@@ -290,7 +291,7 @@ private:
             : _allocator(allocator),                                                                           //
               _isMmapAllocated(needsNoCopy(mirror)),                                                           //
               _isHostAccessible(mirror == nullptr || mirror->isHostAccessible()),                              //
-              _size(align_with_granularity(min_size, mirror ? mirror->granularity() : 0UZ)), _mask(_size - 1), //
+              _size(ringSize(min_size, mirror ? mirror->granularity() : 0UZ)), _mask(_size - 1),               //
               _is_power_of_two(std::has_single_bit(_size)),                                                    //
               _data(_isHostAccessible ? buffer_size(_size, _isMmapAllocated) : 0UZ, _allocator),               //
               _claimStrategy(ClaimType(_size)),                                                                //
@@ -339,6 +340,23 @@ private:
             assert((result * element_size) % granularity == 0);
 
             return result;
+        }
+
+        /// the slot count for at least minSize elements
+        ///
+        /// Where std::size_t has 32 bits, a stream position wraps at 2^32. The count rounds up to a power of two there,
+        /// up to 2^31. A power of two divides 2^32, and each position keeps its slot across the wrap. A ring there can
+        /// hold nearly twice the slots asked for.
+        /// The rounded count keeps the resource's granularity only where the granularity is a power of two, as every page
+        /// size and the granularity of CUDA's virtual memory are.
+        static std::size_t ringSize(std::size_t minSize, std::size_t granularity) {
+            const std::size_t aligned = align_with_granularity(minSize, granularity);
+            if constexpr (std::numeric_limits<std::size_t>::digits < 64) {
+                constexpr std::size_t kLargestPowerOfTwo = std::size_t{1} << (std::numeric_limits<std::size_t>::digits - 1);
+                return aligned == 0UZ || aligned > kLargestPowerOfTwo ? aligned : std::bit_ceil(aligned);
+            } else {
+                return aligned;
+            }
         }
 
         static std::size_t buffer_size(const std::size_t size, bool isMmapAllocated) {
