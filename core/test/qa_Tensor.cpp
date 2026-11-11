@@ -13,8 +13,16 @@
 #include <ranges>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <vector>
+
+template<typename TTensor>
+concept HasPushBack = requires(TTensor tensor) { tensor.push_back(1); };
+template<typename TTensor>
+concept HasEmplaceBack = requires(TTensor tensor) { tensor.emplace_back(1); };
+template<typename TTensor>
+concept HasPopBack = requires(TTensor tensor) { tensor.pop_back(); };
 
 template<class T, std::size_t N>
 requires(N == 2)
@@ -674,6 +682,60 @@ const boost::ut::suite<"Tensor<T> Vector Compatibility"> _tensorVector = [] {
         expect(eq(matrix.size(), 7UZ));
         expect(eq(matrix.back(), 100));
     };
+
+    "growth and shrinkage leave a row-major sequence shape"_test = [] {
+        const auto expectSequence = [](const auto& tensor, std::string_view operation) {
+            expect(eq(tensor.rank(), 1UZ)) << operation;
+            expect(eq(tensor.extent(0UZ), tensor.size())) << operation;
+            expect(eq(tensor.stride(0UZ), 1UZ)) << operation;
+            expect(tensor.is_contiguous()) << operation;
+        };
+
+        Tensor<int> flattened({2UZ, 3UZ});
+        std::iota(flattened.begin(), flattened.end(), 0);
+        flattened.push_back(100);
+        expectSequence(flattened, "push_back(T&&) on rank 2");
+        const gr::TensorView<int> view(flattened);
+        expect(std::ranges::equal(view, std::vector<int>{0, 1, 2, 3, 4, 5, 100})) << "a view reads the flattened data in order";
+
+        Tensor<int> assigned;
+        assigned.assign(std::vector<int>{1, 2, 3});
+        expectSequence(assigned, "assign(range) on an empty tensor");
+
+        Tensor<int> popped({2UZ, 3UZ});
+        popped.pop_back();
+        expectSequence(popped, "pop_back on rank 2");
+    };
+
+    "push_back of the tensor's own element survives reallocation"_test = [] {
+        Tensor<int> tensor;
+        tensor.push_back(12345);
+        while (tensor.size() < tensor.capacity()) {
+            tensor.push_back(0);
+        }
+        const std::size_t sizeBefore = tensor.size();
+        tensor.push_back(tensor[0UZ]);
+        expect(gt(tensor.capacity(), sizeBefore)) << "the case grows the storage";
+        expect(eq(tensor.back(), tensor[0UZ]));
+    };
+
+    "a static rank of 2 takes resize, assignment and growth"_test = [] {
+        constexpr std::size_t dyn = std::dynamic_extent;
+        Tensor<int, dyn, dyn> matrix({2UZ, 3UZ});
+        matrix.resize({3UZ, 4UZ});
+        expect(eq(matrix.size(), 12UZ));
+        expect(eq(matrix.stride(0UZ), matrix.extent(1UZ)));
+
+        matrix.push_back(5);
+        expect(eq(matrix.extent(0UZ), matrix.size())) << "growth keeps rank 2 with one column";
+        expect(eq(matrix.extent(1UZ), 1UZ));
+        expect(eq(matrix.stride(0UZ), 1UZ));
+
+        matrix = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+        expect(eq(matrix.back(), 13));
+        expect(throws([&matrix] { matrix.reshape({13UZ}); })) << "rank 1 differs from the static rank";
+        expect(eq(matrix.rank(), 2UZ));
+    };
 };
 
 const boost::ut::suite<"Tensor<T> Assignment"> _tensorAssignment = [] {
@@ -971,6 +1033,23 @@ const boost::ut::suite<"Tensor<T> Error Handling"> _tensorErrors = [] {
         expect(eq(FixedDoubleColumns(matching).size(), 0UZ));
     };
 
+    "a resize to an extent that differs from a static extent throws and keeps the shape"_test = [] {
+        using FixedColumns = Tensor<int, std::dynamic_extent, 4UZ>;
+        using Rank2        = Tensor<int, std::dynamic_extent, std::dynamic_extent>;
+        static_assert(HasPushBack<Rank2> && HasEmplaceBack<Rank2> && HasPopBack<Rank2>);
+        static_assert(!HasPushBack<FixedColumns> && !HasEmplaceBack<FixedColumns> && !HasPopBack<FixedColumns>);
+
+        FixedColumns tensor(gr::extents_from, {2UZ, 4UZ});
+        expect(throws([&tensor] { tensor.resize({3UZ, 5UZ}); }));
+        expect(eq(tensor.extent(0UZ), 2UZ));
+        expect(eq(tensor.extent(1UZ), 4UZ));
+        expect(eq(tensor.size(), 8UZ));
+
+        tensor.resize({3UZ, 4UZ});
+        expect(eq(tensor.extent(0UZ), 3UZ));
+        expect(eq(tensor.size(), 12UZ));
+    };
+
     "Extents-data mismatch"_test = [] {
         std::vector<int> data{1, 2, 3, 4, 5, 6};
 
@@ -1140,6 +1219,25 @@ const boost::ut::suite<"Tensor<T> Memory Management"> _tensorMemory = [] {
 
         expect(eq(tensor.size(), 4UZ));
         expect(eq(tensor._data.resource(), &resource2));
+    };
+
+    "an extents initializer list keeps the caller's memory resource"_test = [] {
+        std::array<std::byte, 1024UZ>       buffer{};
+        std::pmr::monotonic_buffer_resource arena(buffer.data(), buffer.size(), std::pmr::null_memory_resource());
+        const auto                          inArena = [&buffer](const float* element) {
+            const auto* address = reinterpret_cast<const std::byte*>(element);
+            return address >= buffer.data() && address < buffer.data() + buffer.size();
+        };
+
+        const Tensor<float> fromSizeT({2UZ, 3UZ}, &arena);
+        expect(fromSizeT.resource() == &arena);
+        expect(inArena(fromSizeT.data())) << "the elements live in the arena";
+        expect(eq(fromSizeT.size(), 6UZ));
+
+        const Tensor<float> fromInt({2, 3}, &arena);
+        expect(fromInt.resource() == &arena);
+        expect(inArena(fromInt.data())) << "the elements live in the arena";
+        expect(std::ranges::equal(fromInt.extents(), std::array{2UZ, 3UZ}));
     };
 };
 

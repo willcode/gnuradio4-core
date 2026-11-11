@@ -356,10 +356,14 @@ struct vector<T, true> { // managed vector
     template<class... Args>
     T& emplace_back(Args&&... args) {
         if (_size == _capacity) {
+            // an argument may refer to an element of this vector: the new element is built before the storage moves
+            T element(std::forward<Args>(args)...);
             reserve(_next_cap(_capacity, _size + 1UZ));
+            T* where = std::construct_at(_data + _size, std::move(element));
+            ++_size;
+            return *where;
         }
-        T* where = _data + _size;
-        std::construct_at(where, std::forward<Args>(args)...);
+        T* where = std::construct_at(_data + _size, std::forward<Args>(args)...);
         ++_size;
         return *where;
     }

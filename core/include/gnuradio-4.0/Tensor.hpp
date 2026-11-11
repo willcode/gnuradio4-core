@@ -33,6 +33,8 @@ inline constexpr std::size_t kMaxRank = 8UZ;
 #else
 inline constexpr std::size_t kMaxRank = GR_TENSOR_MAX_RANK;
 #endif
+
+inline constexpr auto toExtent = [](std::integral auto extent) { return static_cast<std::size_t>(extent); };
 } // namespace detail
 
 /**
@@ -228,6 +230,60 @@ struct TensorBase {
         }
     }
 
+    // a given extent must equal the extent the type fixes for that dimension; the rank is checked before. Extents that
+    // are all 0 pass: a default-constructed or cleared tensor has them whatever its type fixes
+    template<typename TExtents>
+    static constexpr void checkStaticExtents(const TExtents& givenExtents) {
+        if constexpr (sizeof...(Ex) != 0UZ) {
+            if (std::ranges::all_of(givenExtents, [](std::size_t extent) { return extent == 0UZ; })) {
+                return;
+            }
+            auto given = std::ranges::begin(givenExtents);
+            for (const std::size_t fixedExtent : {Ex...}) {
+                if (fixedExtent != std::dynamic_extent && fixedExtent != *given) {
+                    throw std::runtime_error("Tensor: a given extent differs from the type's static extent.");
+                }
+                ++given;
+            }
+        }
+    }
+
+    // sets the rank and extents and recomputes the row-major strides; leaves the data alone
+    // throws std::runtime_error, with the shape unchanged, for a rank above kMaxRank, one that differs from a static
+    // rank, or an extent that differs from a static extent; extents that are all 0 pass
+    template<std::ranges::sized_range Range>
+    constexpr void setShape(const Range& newExtents)
+    requires(!detail::all_static_v<Ex...>)
+    {
+        const std::size_t newRank = static_cast<std::size_t>(std::ranges::size(newExtents));
+        if constexpr (sizeof...(Ex) == 0UZ) {
+            if (newRank > detail::kMaxRank) {
+                throw std::runtime_error("Tensor: rank too large");
+            }
+        } else if (newRank != sizeof...(Ex)) {
+            throw std::runtime_error("Tensor: rank mismatch");
+        }
+        checkStaticExtents(newExtents);
+        // newExtents may be this tensor's own extents(): read them all before writing any
+        decltype(_metaInfo.extents) staged{};
+        std::ranges::copy(newExtents, staged.begin());
+        if constexpr (sizeof...(Ex) == 0UZ) {
+            _metaInfo.rank = newRank;
+        }
+        _metaInfo.extents = staged;
+        recomputeStrides();
+    }
+
+    // shapes a tensor that holds n elements as a sequence: extents {n}, or {n, 1, ...} for a static rank above 1
+    constexpr void setSequenceShape(std::size_t n)
+    requires(!detail::all_static_v<Ex...>)
+    {
+        std::array<std::size_t, (sizeof...(Ex) == 0UZ ? 1UZ : sizeof...(Ex))> sequenceExtents{};
+        sequenceExtents.fill(1UZ);
+        sequenceExtents[0UZ] = n;
+        setShape(sequenceExtents);
+    }
+
     static constexpr std::size_t product(std::span<const std::size_t> ex) {
         std::size_t n{1UZ};
         for (auto e : ex) {
@@ -316,10 +372,8 @@ struct TensorBase {
             return;
         }
 
-        _metaInfo.rank       = std::ranges::size(newExtents);
-        std::size_t new_size = product(std::span(newExtents.begin(), newExtents.end()));
-        std::ranges::copy_n(std::ranges::begin(newExtents), static_cast<std::ptrdiff_t>(_metaInfo.rank), _metaInfo.extents.begin());
-        recomputeStrides();
+        const std::size_t new_size = product(std::span(newExtents.begin(), newExtents.end()));
+        setShape(newExtents);
         _data.assign(new_size, value);
     }
 
@@ -596,11 +650,7 @@ struct TensorBase {
         if (newN != size()) {
             throw std::runtime_error("TensorBase::reshape: size mismatch");
         }
-        if constexpr (sizeof...(Ex) == 0UZ) {
-            _metaInfo.rank = std::ranges::size(newExtents);
-        }
-        std::ranges::copy_n(std::ranges::begin(newExtents), static_cast<std::ptrdiff_t>(std::ranges::size(newExtents)), _metaInfo.extents.begin());
-        recomputeStrides();
+        setShape(newExtents);
     }
 
     [[nodiscard]] TensorView<T> slice(std::initializer_list<std::pair<std::size_t, std::size_t>> ranges) const {
@@ -954,7 +1004,7 @@ struct Tensor<T, Ex...> : TensorBase<T, true, Ex...> { // fully or partially dyn
         } else if (sizeof...(Ex) != ext_size) {
             throw std::runtime_error("Tensor: rank mismatch");
         }
-        checkStaticExtents(extents_);
+        base_t::checkStaticExtents(extents_);
 
         std::ranges::copy_n(std::ranges::begin(extents_), static_cast<std::ptrdiff_t>(ext_size), base_t::_metaInfo.extents.begin());
         base_t::recomputeStrides();
@@ -974,16 +1024,11 @@ struct Tensor<T, Ex...> : TensorBase<T, true, Ex...> { // fully or partially dyn
     // 2. integral literals with non-integral T → extents (type mismatch disambiguates)
     Tensor(std::initializer_list<std::size_t> extents_, std::pmr::memory_resource* mr = std::pmr::get_default_resource())
     requires(!std::integral<T> && !(sizeof...(Ex) == 1UZ && ((Ex == std::dynamic_extent) && ...)))
-    {
-        *this = Tensor(gr::extents_from, std::span<const std::size_t>(extents_.begin(), extents_.size()), mr);
-    }
+        : Tensor(gr::extents_from, std::span<const std::size_t>(extents_.begin(), extents_.size()), mr) {}
 
     template<typename U>
     requires(!std::integral<T> && std::integral<U> && !std::same_as<U, std::size_t> && !(sizeof...(Ex) == 1UZ && ((Ex == std::dynamic_extent) && ...)))
-    Tensor(std::initializer_list<U> extents_, std::pmr::memory_resource* mr = std::pmr::get_default_resource()) {
-        std::vector<std::size_t> dims(extents_.begin(), extents_.end());
-        *this = Tensor(gr::extents_from, std::span<const std::size_t>(dims.data(), dims.size()), mr);
-    }
+    Tensor(std::initializer_list<U> extents_, std::pmr::memory_resource* mr = std::pmr::get_default_resource()) : Tensor(gr::extents_from, std::views::transform(extents_, detail::toExtent), mr) {}
 
     template<typename U> // 3. size_t literals with integral T (but T != size_t) → extents
     requires(std::integral<T> && std::same_as<U, std::size_t> && !std::same_as<T, std::size_t> && !(sizeof...(Ex) == 1UZ && ((Ex == std::dynamic_extent) && ...)))
@@ -1036,7 +1081,7 @@ struct Tensor<T, Ex...> : TensorBase<T, true, Ex...> { // fully or partially dyn
         } else if (sizeof...(Ex) != extents_.size()) {
             throw std::runtime_error("Tensor: provided rank incompatible to pre-defined extents.");
         }
-        checkStaticExtents(extents_);
+        base_t::checkStaticExtents(extents_);
         std::ranges::copy_n(extents_.begin(), static_cast<std::ptrdiff_t>(std::ranges::size(extents_)), base_t::_metaInfo.extents.begin());
         base_t::recomputeStrides();
 
@@ -1099,7 +1144,7 @@ struct Tensor<T, Ex...> : TensorBase<T, true, Ex...> { // fully or partially dyn
         } else if (sizeof...(Ex) != extents_.size()) {
             throw std::runtime_error("Tensor: provided rank incompatible to pre-defined extents.");
         }
-        checkStaticExtents(extents_);
+        base_t::checkStaticExtents(extents_);
         std::ranges::copy_n(extents_.begin(), static_cast<std::ptrdiff_t>(extents_.size()), base_t::_metaInfo.extents.begin());
         base_t::recomputeStrides();
 
@@ -1121,7 +1166,7 @@ struct Tensor<T, Ex...> : TensorBase<T, true, Ex...> { // fully or partially dyn
         } else if (sizeof...(Ex) != extents_.size()) {
             throw std::runtime_error("Tensor: provided rank incompatible to pre-defined extents.");
         }
-        checkStaticExtents(extents_);
+        base_t::checkStaticExtents(extents_);
         std::ranges::copy_n(extents_.begin(), static_cast<std::ptrdiff_t>(extents_.size()), base_t::_metaInfo.extents.begin());
         base_t::recomputeStrides();
 
@@ -1197,7 +1242,7 @@ struct Tensor<T, Ex...> : TensorBase<T, true, Ex...> { // fully or partially dyn
         } else if (sizeof...(Ex) != other.rank()) {
             throw std::runtime_error("Tensor: provided rank incompatible to pre-defined extents.");
         }
-        checkStaticExtents(other.extents());
+        base_t::checkStaticExtents(other.extents());
         std::ranges::copy_n(other._metaInfo.extents.begin(), static_cast<std::ptrdiff_t>(other.rank()), base_t::_metaInfo.extents.begin());
         base_t::recomputeStrides();
 
@@ -1248,12 +1293,8 @@ struct Tensor<T, Ex...> : TensorBase<T, true, Ex...> { // fully or partially dyn
         // fully dynamic rank and shape not set yet → define 1-D shape from the range
         if constexpr (sizeof...(Ex) == 0UZ) {
             if (base_t::rank() == 0UZ) {
-                base_t::_metaInfo.rank         = 1UZ;
-                base_t::_metaInfo.extents[0UZ] = n;
-                base_t::recomputeStrides();
-
-                // vector/pmr::vector-like container_type: assign from iterators
                 base_t::_data.assign(std::ranges::begin(vec), std::ranges::end(vec));
+                base_t::setSequenceShape(n);
                 return *this;
             }
         }
@@ -1284,9 +1325,8 @@ struct Tensor<T, Ex...> : TensorBase<T, true, Ex...> { // fully or partially dyn
 
         // fully dynamic rank w/o extents -> treat as 1D initialisation
         if (extents().empty()) {
-            base_t::_metaInfo.rank       = 1UZ;
-            base_t::_metaInfo.extents[0] = n;
             base_t::_data.assign(std::ranges::begin(values), std::ranges::end(values));
+            base_t::setSequenceShape(n);
             return *this;
         }
 
@@ -1302,11 +1342,9 @@ struct Tensor<T, Ex...> : TensorBase<T, true, Ex...> { // fully or partially dyn
         const auto n = initializer_list.size();
 
         // fully dynamic rank w/o extents -> define 1D shape from init-list
-        if (base_t::_metaInfo.rank == 0UZ) {
-            base_t::_metaInfo.rank       = 1UZ;
-            base_t::_metaInfo.extents[0] = n;
-            base_t::recomputeStrides();
+        if (base_t::rank() == 0UZ) {
             base_t::_data.assign(initializer_list.begin(), initializer_list.end());
+            base_t::setSequenceShape(n);
             return *this;
         }
 
@@ -1335,93 +1373,39 @@ struct Tensor<T, Ex...> : TensorBase<T, true, Ex...> { // fully or partially dyn
         return *this;
     }
 
-    void push_back(const T& value) {
-        if (base_t::rank() > 1) {
-            // for multi-dim tensors, flatten to 1D
-            if constexpr (sizeof...(Ex) == 0UZ) {
-                base_t::_metaInfo.rank = 1UZ;
-            }
-            base_t::_metaInfo.extents[0] = base_t::size();
-            std::ranges::fill(base_t::_metaInfo.extents.begin() + 1, base_t::_metaInfo.extents.end(), 0UZ);
-        } else if (base_t::rank() == 0) {
-            // for uninitialized tensors, initialize as 1D
-            if constexpr (sizeof...(Ex) == 0UZ) {
-                base_t::_metaInfo.rank = 1UZ; // ADD: Set rank!
-            }
-            base_t::_metaInfo.extents[0] = 0;
-        }
-
-        base_t::recomputeStrides();
-        base_t::_data.resize(base_t::size() + 1UZ);
-        base_t::_data.back() = value;
-        ++base_t::_metaInfo.extents[0];
+    // push_back, emplace_back and pop_back reshape the tensor to {size()}, or {size(), 1, ...} for a static rank above 1
+    void push_back(const T& value)
+    requires((Ex == std::dynamic_extent) && ...)
+    {
+        std::ignore = emplace_back(value);
     }
 
-    void push_back(T&& value) {
-        if (base_t::rank() > 1) {
-            base_t::_metaInfo.rank       = 1UZ;
-            base_t::_metaInfo.extents[0] = base_t::size();
-        } else if (base_t::rank() == 0) {
-            base_t::_metaInfo.rank       = 1UZ;
-            base_t::_metaInfo.extents[0] = 0UZ;
-        }
-        base_t::_data.resize(base_t::size() + 1UZ);
-        base_t::_data.back() = std::move(value);
-        ++base_t::_metaInfo.extents[0];
+    void push_back(T&& value)
+    requires((Ex == std::dynamic_extent) && ...)
+    {
+        std::ignore = emplace_back(std::move(value));
     }
 
     template<typename... Args>
+    requires((Ex == std::dynamic_extent) && ...)
     T& emplace_back(Args&&... args) {
-        if (base_t::rank() > 1) {
-            base_t::_metaInfo.extents = {base_t::size()};
-        } else if (base_t::rank() == 0) {
-            base_t::_metaInfo.extents = {0};
-        }
-        auto& ref = base_t::_data.emplace_back(std::forward<Args>(args)...);
-        ++base_t::_metaInfo.extents[0];
-        return ref;
+        T& element = base_t::_data.emplace_back(std::forward<Args>(args)...);
+        base_t::setSequenceShape(base_t::_data.size());
+        return element;
     }
 
-    void pop_back() {
+    void pop_back()
+    requires((Ex == std::dynamic_extent) && ...)
+    {
         if (base_t::empty()) {
             throw std::runtime_error("pop_back on empty tensor");
         }
-
-        if (base_t::rank() <= 1) {
-            base_t::_data.pop_back();
-            if (base_t::rank() == 1) {
-                --base_t::_metaInfo.extents[0];
-                if (base_t::_metaInfo.extents[0] == 0) {
-                    std::ranges::fill(base_t::_metaInfo.extents, 0UZ);
-                }
-            }
-        } else {
-            base_t::_metaInfo.extents = {base_t::size()};
-            base_t::_data.pop_back();
-            --base_t::_metaInfo.extents[0];
-        }
+        base_t::_data.pop_back();
+        base_t::setSequenceShape(base_t::_data.size());
     }
 
 private:
     static container_type make_container(std::pmr::memory_resource* mr) { return container_type(mr); }
-
-    // throws when a given extent differs from the one the type fixes; each caller has checked the rank. Extents that are
-    // all 0 pass: a default-constructed or cleared tensor has them whatever its type fixes
-    template<typename TExtents>
-    static void checkStaticExtents(const TExtents& givenExtents) {
-        if constexpr (sizeof...(Ex) != 0UZ) {
-            if (std::ranges::all_of(givenExtents, [](std::size_t extent) { return extent == 0UZ; })) {
-                return;
-            }
-            auto given = std::ranges::begin(givenExtents);
-            for (const std::size_t fixedExtent : {Ex...}) {
-                if (fixedExtent != std::dynamic_extent && fixedExtent != *given) {
-                    throw std::runtime_error("Tensor: a given extent differs from the type's static extent.");
-                }
-                ++given;
-            }
-        }
-    }
 }; // struct Tensor -- partially/fully dynamic
 
 // ---- CTAD guides ----
@@ -1485,11 +1469,11 @@ struct TensorView : TensorBase<T, false, Ex...> {
     // construct from pointer, extents, and strides
     template<typename ExtentRange, typename StrideRange>
     TensorView(T* data, const ExtentRange& extents, const StrideRange& strides) {
-        if constexpr (sizeof...(Ex) == 0UZ) {
-            base_t::_metaInfo.rank = static_cast<std::size_t>(extents.size());
+        if (std::ranges::size(strides) < std::ranges::size(extents)) {
+            throw std::runtime_error("TensorView: fewer strides than extents");
         }
-        std::copy(extents.begin(), extents.end(), base_t::_metaInfo.extents.begin());
-        std::copy(strides.begin(), strides.end(), base_t::_metaInfo.strides.begin());
+        base_t::setShape(extents);
+        std::ranges::copy_n(std::ranges::begin(strides), static_cast<std::ptrdiff_t>(base_t::rank()), base_t::_metaInfo.strides.begin());
         base_t::_data._size     = base_t::checked_size(base_t::extents());
         base_t::_data._capacity = base_t::_data._size;
         base_t::_data._data     = data;
@@ -1498,11 +1482,7 @@ struct TensorView : TensorBase<T, false, Ex...> {
     // construct from pointer and extents (compute default strides)
     template<typename ExtentRange>
     TensorView(T* data, const ExtentRange& extents) {
-        if constexpr (sizeof...(Ex) == 0UZ) {
-            base_t::_metaInfo.rank = extents.size();
-        }
-        std::copy(extents.begin(), extents.end(), base_t::_metaInfo.extents.begin());
-        base_t::recomputeStrides();
+        base_t::setShape(extents);
         base_t::_data._size     = base_t::checked_size(base_t::extents());
         base_t::_data._capacity = base_t::_data.size();
         base_t::_data._data     = data;
@@ -1511,12 +1491,9 @@ struct TensorView : TensorBase<T, false, Ex...> {
     template<typename U, std::size_t... VEx>
     requires(std::same_as<std::remove_const_t<T>, std::remove_const_t<U>> && !std::is_const_v<U>)
     TensorView(const TensorView<U, VEx...>& other) {
-        if constexpr (sizeof...(Ex) == 0UZ) {
-            base_t::_metaInfo.rank = other.rank();
-        }
         if constexpr (!detail::all_static_v<Ex...>) {
-            std::copy_n(other.extents().begin(), other.rank(), base_t::_metaInfo.extents.begin());
-            std::copy_n(other.strides().begin(), other.rank(), base_t::_metaInfo.strides.begin());
+            base_t::setShape(other.extents());
+            std::ranges::copy(other.strides(), base_t::_metaInfo.strides.begin());
         }
 
         base_t::_data._data     = const_cast<base_t::element_type*>(other.data());
@@ -1528,13 +1505,9 @@ struct TensorView : TensorBase<T, false, Ex...> {
     template<typename U, std::size_t... TEx>
     requires(std::same_as<std::remove_const_t<T>, std::remove_const_t<U>>)
     explicit TensorView(Tensor<U, TEx...>& tensor) {
-        if constexpr (sizeof...(Ex) == 0UZ) {
-            base_t::_metaInfo.rank = tensor.rank();
-        }
-
         if constexpr (!detail::all_static_v<Ex...>) {
-            std::copy_n(tensor.extents().begin(), tensor.rank(), base_t::_metaInfo.extents.begin());
-            std::copy_n(tensor.strides().begin(), tensor.rank(), base_t::_metaInfo.strides.begin());
+            base_t::setShape(tensor.extents());
+            std::ranges::copy(tensor.strides(), base_t::_metaInfo.strides.begin());
         }
 
         base_t::_data._data     = tensor.data(); // alias
@@ -1550,12 +1523,9 @@ struct TensorView : TensorBase<T, false, Ex...> {
     template<typename U, std::size_t... VEx>
     requires(std::is_const_v<T> && std::same_as<std::remove_const_t<T>, std::remove_const_t<U>>)
     TensorView& operator=(TensorView<U, VEx...>& other) {
-        if constexpr (sizeof...(Ex) == 0UZ) {
-            base_t::_metaInfo.rank = other.rank();
-        }
         if constexpr (!detail::all_static_v<Ex...>) {
-            std::copy_n(other.extents().begin(), other.rank(), base_t::_metaInfo.extents.begin());
-            std::copy_n(other.strides().begin(), other.rank(), base_t::_metaInfo.strides.begin());
+            base_t::setShape(other.extents());
+            std::ranges::copy(other.strides(), base_t::_metaInfo.strides.begin());
         }
 
         base_t::_data._data     = other.data();
