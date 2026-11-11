@@ -1113,7 +1113,7 @@ public:
 
     void registerPool(std::string name, std::shared_ptr<TaskExecutor> pool) {
         std::scoped_lock lock(_mutex);
-        if (!_pools.emplace(std::move(name), std::move(pool)).second) {
+        if (!_pools.try_emplace(name, std::move(pool)).second) {
             throw std::invalid_argument(std::format("pool({}) already registered with that name -> use replacePool(...) instead.", name));
         }
     }
