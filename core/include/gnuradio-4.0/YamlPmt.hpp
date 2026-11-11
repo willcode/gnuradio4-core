@@ -594,27 +594,19 @@ std::expected<T, ValueParseError> parseAs(std::string_view sv) {
         } else if (sv == ".nan" || sv == ".NaN" || sv == ".NAN") {
             return std::numeric_limits<T>::quiet_NaN();
         }
-        std::string tempParse(sv.data(), sv.size());
-        try {
-            // a scalar is a number only when the whole scalar is one (YAML core schema), so '2/3' and '8psk' are strings, not 2 and 8
-            std::size_t convertedLength = 0UZ;
-            T           value{};
-            if constexpr (std::is_same_v<T, float>) {
-                value = std::stof(tempParse, &convertedLength);
-            } else {
-                value = std::stod(tempParse, &convertedLength);
-            }
-            if (convertedLength != tempParse.size()) {
-                return std::unexpected(ValueParseError{0UZ, std::format("Invalid floating-point-type value '{}' (error: trailing characters)", tempParse)});
-            }
-            return value;
-        } catch (std::invalid_argument& e) { // specifically: std::invalid_argument or std::out_of_range
-            return std::unexpected(ValueParseError{0UZ, std::format("std::invalid_argument exception for expected floating-point value of '{}' - error: {}", tempParse, e.what())});
-        } catch (std::out_of_range& e) { // specifically: std::invalid_argument or std::out_of_range
-            return std::unexpected(ValueParseError{0UZ, std::format("std::out_of_range exception for expected floating-point value of '{}' - error: {}", tempParse, e.what())});
-        } catch (std::exception& e) { // specifically: std::invalid_argument or std::out_of_range
-            return std::unexpected(ValueParseError{0UZ, std::format("std::exception for expected floating-point value of '{}' - error: {}", tempParse, e.what())});
+        // a scalar is a number only when fromCharsAsStrtod reads all of it: '2/3' and '8psk' stay strings, 'inf' and 'nan' become doubles
+        T value{};
+        const auto [end, ec] = gr::pmt::detail::fromCharsAsStrtod(sv.data(), sv.data() + sv.size(), value);
+        if (ec == std::errc::result_out_of_range) {
+            return std::unexpected(ValueParseError{0UZ, std::format("Invalid floating-point-type value '{}' (error: out of range)", sv)});
         }
+        if (ec != std::errc{}) {
+            return std::unexpected(ValueParseError{0UZ, std::format("Invalid floating-point-type value '{}' (error: not a number)", sv)});
+        }
+        if (end != sv.data() + sv.size()) {
+            return std::unexpected(ValueParseError{0UZ, std::format("Invalid floating-point-type value '{}' (error: trailing characters)", sv)});
+        }
+        return value;
     } else if constexpr (std::is_integral_v<T>) {
         sv                 = trim(sv); // trim leading and trailing whitespace
         auto parseWithBase = [](std::string_view s, int base) -> std::expected<T, ValueParseError> {

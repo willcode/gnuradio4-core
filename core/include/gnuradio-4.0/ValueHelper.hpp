@@ -6,11 +6,13 @@
 #include <gnuradio-4.0/meta/utils.hpp>
 
 #include <array>
+#include <charconv>
 #include <concepts>
 #include <expected>
 #include <limits>
 #include <map>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -47,6 +49,40 @@ struct ConversionError {
 };
 
 inline bool operator==(ConversionError::Kind lhs, ConversionError::Kind rhs) noexcept { return static_cast<std::uint8_t>(lhs) == static_cast<std::uint8_t>(rhs); }
+
+namespace detail {
+
+// reads a number in the form strtod takes in the "C" locale, independent of the current locale
+// the form: an optional '+' or '-', then a decimal number, a hexadecimal number after "0x" or "0X", "inf", "infinity" or "nan"
+// leading whitespace is not skipped; the result follows std::from_chars
+template<std::floating_point T>
+std::from_chars_result fromCharsAsStrtod(const char* first, const char* last, T& value) noexcept {
+    const char* cursor   = first;
+    const bool  negative = cursor != last && *cursor == '-';
+    if (cursor != last && (*cursor == '+' || *cursor == '-')) {
+        ++cursor;
+    }
+    constexpr auto    isHexDigitOrPoint = [](char c) { return c == '.' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); };
+    std::chars_format format            = std::chars_format::general;
+    if (last - cursor > 2 && cursor[0] == '0' && (cursor[1] == 'x' || cursor[1] == 'X') && isHexDigitOrPoint(cursor[2])) {
+        cursor += 2;
+        format = std::chars_format::hex;
+    }
+    if (cursor != last && *cursor == '-') { // std::from_chars would take a second sign
+        return {first, std::errc::invalid_argument};
+    }
+    T                            magnitude{};
+    const std::from_chars_result result = std::from_chars(cursor, last, magnitude, format);
+    if (result.ec == std::errc::invalid_argument) {
+        return {first, result.ec};
+    }
+    if (result.ec == std::errc{}) {
+        value = negative ? -magnitude : magnitude;
+    }
+    return result;
+}
+
+} // namespace detail
 
 namespace detail { // type traits
 

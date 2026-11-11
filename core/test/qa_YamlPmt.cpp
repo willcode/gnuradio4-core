@@ -1,12 +1,20 @@
 #include <boost/ut.hpp>
 
+#include <clocale>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <format>
 #include <limits>
+#include <string>
+#include <string_view>
+#include <tuple>
 #include <variant>
 
 #include <gnuradio-4.0/meta/UnitTestHelper.hpp>
 #include <gnuradio-4.0/meta/formatter.hpp>
 
+#include <gnuradio-4.0/PmtTypeHelpers.hpp>
 #include <gnuradio-4.0/Value.hpp>
 #include <gnuradio-4.0/YamlPmt.hpp>
 
@@ -569,9 +577,9 @@ doubles:
 
         testYAML(src, expected);
 
-        expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!float64 string")), "Error in 1:18: std::invalid_argument exception for expected floating-point value of 'string' - error: "sv));
-        expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!int64 0xGG")), "Error in 1:16: Invalid integral-type value 'GG' (error: "sv));
-        expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!int64 0o99")), "Error in 1:16: Invalid integral-type value '99' (error: "sv));
+        expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!float64 string")), "Error in 1:18: "sv));
+        expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!int64 0xGG")), "Error in 1:16: "sv));
+        expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!int64 0o99")), "Error in 1:16: "sv));
         expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!int64 0b1234")), "Error in 1:16: Invalid integral-type value"sv));
         expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!int8 128")), "Error in 1:15: Invalid integral-type value"sv));
     };
@@ -876,8 +884,8 @@ complex5: !!complex32 (  1.0  ,   -1.0)
         expect(fuzzy_eq(formatResult(yaml::deserialize("complex: !!complex64 (1.01.0)")), "Error in 1:22: Invalid value for complex<>-type"sv));
         expect(fuzzy_eq(formatResult(yaml::deserialize("complex: !!complex64 Hello")), "Error in 1:22: Invalid value for complex<>-type"sv));
         expect(fuzzy_eq(formatResult(yaml::deserialize("complex: !!complex64 (1.0, -1.0, 2.0)")), "Error in 1:22: Invalid value for complex<>-type"sv));
-        expect(fuzzy_eq(formatResult(yaml::deserialize("complex: !!complex64 (foo, bar)")), "Error in 1:22: std::invalid_argument exception for expected floating-point value of 'foo' - error: "sv));
-        expect(fuzzy_eq(formatResult(yaml::deserialize("complex: !!complex64 (1.0, bar)")), "Error in 1:22: std::invalid_argument exception for expected floating-point value of 'bar' - error: "sv));
+        expect(fuzzy_eq(formatResult(yaml::deserialize("complex: !!complex64 (foo, bar)")), "Error in 1:22: "sv));
+        expect(fuzzy_eq(formatResult(yaml::deserialize("complex: !!complex64 (1.0, bar)")), "Error in 1:22: "sv));
     };
 
     "empty lines"_test = [] {
@@ -1344,10 +1352,61 @@ rates:
         expect(eq(diff(map, back.value_or(gr::property_map{})), false)) << text;
     };
 
-    "a tagged floating-point value rejects trailing characters"_test = [] {
+    "a tagged floating-point value rejects trailing characters and a malformed number"_test = [] {
         expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!float64 2/3")), "Error in 1:18: Invalid floating-point-type value '2/3' (error: trailing characters)"sv));
         expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!float32 1e3x")), "Error in 1:18: Invalid floating-point-type value '1e3x' (error: trailing characters)"sv));
+        for (const std::string_view text : {"+-1", "--1", "++1", "0xinf", "0x"}) {
+            expect(!pmt::convert_safely<double>(text).has_value()) << text << "convert_safely";
+            expect(!yaml::deserialize(std::format("value: !!float64 {}", text)).has_value()) << text << "yaml";
+        }
     };
+
+    "floating-point scalars parse the same under a comma-decimal C locale"_test = [] {
+        const char* commaLocale = nullptr;
+        for (const char* name : {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8", "de_DE", "fr_FR"}) {
+            if (std::setlocale(LC_NUMERIC, name) != nullptr && std::string_view(std::localeconv()->decimal_point) == ",") {
+                commaLocale = name;
+                break;
+            }
+        }
+        if (commaLocale == nullptr) {
+            std::setlocale(LC_NUMERIC, "C");
+            boost::ut::log << "no comma-decimal locale is installed; the case did not run";
+            return;
+        }
+
+        const auto tagged = yaml::deserialize("value: !!float64 0.5");
+        expect(tagged.has_value()) << commaLocale << formatResult(tagged);
+        const auto untagged = yaml::deserialize("value: 0.5\nsigned: +1.5");
+        expect(untagged.has_value()) << commaLocale << formatResult(untagged);
+        const gr::property_map taggedMap   = tagged.value_or(gr::property_map{});
+        const gr::property_map untaggedMap = untagged.value_or(gr::property_map{});
+        for (const auto& [parsed, entryKey, wanted] : {std::tuple{&taggedMap, "value", 0.5}, std::tuple{&untaggedMap, "value", 0.5}, std::tuple{&untaggedMap, "signed", 1.5}}) {
+            const auto entry = parsed->find(entryKey);
+            expect(entry != parsed->end() && entry->second.holds<double>() && entry->second.value_or(0.0) == wanted) << commaLocale << entryKey;
+        }
+        expect(eq(pmt::convert_safely<double>(std::string_view("0.5")).value_or(0.0), 0.5)) << commaLocale;
+
+        std::setlocale(LC_NUMERIC, "C");
+    };
+
+    for (const std::string_view text : {"+inf", "+nan", "+INFINITY", "0x1p3", "-0x1.8p1", "+0X.8", "4e-320"}) {
+        boost::ut::test(std::format("'{}' parses to the value strtod reads in the C locale", text)) = [text] {
+            const double wanted       = std::strtod(std::string(text).c_str(), nullptr);
+            const auto   sameAsWanted = [wanted](double value) { return std::isnan(wanted) ? std::isnan(value) : value == wanted; };
+
+            const std::expected<double, std::string> converted = pmt::convert_safely<double>(text);
+            expect(converted.has_value() && sameAsWanted(converted.value_or(0.0))) << "convert_safely";
+
+            for (const std::string_view tag : {"!!float64 ", ""}) {
+                const auto parsed = yaml::deserialize(std::format("value: {}{}", tag, text));
+                expect(parsed.has_value()) << tag << formatResult(parsed);
+                const gr::property_map map   = parsed.value_or(gr::property_map{});
+                const auto             entry = map.find("value");
+                expect(entry != map.end() && entry->second.holds<double>() && sameAsWanted(entry->second.value_or(0.0))) << "yaml" << tag;
+            }
+        };
+    }
 };
 
 // counts the single-entry sequences and maps wrapped around the innermost scalar

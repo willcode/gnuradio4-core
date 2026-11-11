@@ -99,6 +99,8 @@ constexpr std::string_view trimAndCutComment(std::string_view input) {
     return input;
 }
 
+// parses the whole text as a floating-point number in strtod's "C" locale form, independent of the current locale
+// refuses out-of-range values
 template<typename T>
 requires(std::is_floating_point_v<T>)
 std::expected<T, std::string> parseStringToFloat(std::string_view trimmed) {
@@ -106,51 +108,15 @@ std::expected<T, std::string> parseStringToFloat(std::string_view trimmed) {
     if (trimmed.empty()) {
         return std::unexpected("the text is empty or holds only whitespace or a comment"s);
     }
-#if defined(__clang__)
-    // every Clang version takes this branch; the condition tests __clang__ alone
-    // strtof and strtod read up to a terminator, which a std::string_view does not carry
-    // strtof and strtod return 0 when they consume no character, and such a parse is refused
-    const std::string terminated(trimmed);
-    if constexpr (std::is_same_v<T, float>) {
-        char* endPtr = nullptr;
-        float valF   = std::strtof(terminated.c_str(), &endPtr);
-        if (endPtr == terminated.c_str()) {
-            return std::unexpected("no number at the start of the text"s);
-        }
-        if (endPtr == terminated.c_str() + terminated.size() && !std::isinf(valF)) {
-            return valF;
-        }
-        if (std::isinf(valF)) {
-            return std::unexpected("float parse out-of-range"s);
-        }
-        return std::unexpected("invalid float parse"s);
-    } else {
-        // double
-        char*  endPtr = nullptr;
-        double valD   = std::strtod(terminated.c_str(), &endPtr);
-        if (endPtr == terminated.c_str()) {
-            return std::unexpected("no number at the start of the text"s);
-        }
-        if (endPtr == terminated.c_str() + terminated.size() && !std::isinf(valD)) {
-            return static_cast<T>(valD);
-        }
-        if (std::isinf(valD)) {
-            return std::unexpected("double parse out-of-range"s);
-        }
-        return std::unexpected("invalid double parse"s);
-    }
-#else
-    // Use std::from_chars for supported compilers
     T parsedVal{};
-    auto [p, errorCode] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), parsedVal, std::chars_format::general);
+    const auto [p, errorCode] = fromCharsAsStrtod(trimmed.data(), trimmed.data() + trimmed.size(), parsedVal);
     if (errorCode == std::errc() && p == trimmed.data() + trimmed.size()) {
         return parsedVal;
     }
     if (errorCode == std::errc::result_out_of_range) {
-        return std::unexpected("floating-point out-of-range");
+        return std::unexpected("floating-point out-of-range"s);
     }
-    return std::unexpected("invalid floating-point parse");
-#endif
+    return std::unexpected("invalid floating-point parse"s);
 }
 
 } // namespace detail
