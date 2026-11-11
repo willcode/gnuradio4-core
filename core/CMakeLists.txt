@@ -135,5 +135,8 @@ add_subdirectory(src)
 
 if(ENABLE_TESTING)
   add_subdirectory(test)
+endif()
+
+if(ENABLE_BENCHMARKS AND ENABLE_TESTING) # the benchmarks link Boost.UT, found with the tests
   add_subdirectory(benchmarks)
 endif()
