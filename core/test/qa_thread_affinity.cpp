@@ -1,6 +1,10 @@
 #include <boost/ut.hpp>
 
+#include <algorithm>
+#include <array>
 #include <format>
+#include <system_error>
+#include <vector>
 
 #include <gnuradio-4.0/thread/thread_affinity.hpp>
 

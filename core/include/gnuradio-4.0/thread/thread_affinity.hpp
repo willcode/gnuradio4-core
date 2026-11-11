@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <charconv>
 #include <cstring>
 #include <format>
@@ -216,10 +217,18 @@ inline void setThreadName(const std::string_view& /*threadName*/, thread_type au
 
 #if defined(_POSIX_VERSION) && not defined(__EMSCRIPTEN__) && not defined(__APPLE__)
 namespace detail {
+// one entry per CPU id up to the highest CPU in the set, and at least one per CPU that hardware_concurrency() counts
 inline std::vector<bool> getAffinityMask(const cpu_set_t& cpuSet) {
-    std::vector<bool> bitMask(std::min(sizeof(cpu_set_t), static_cast<size_t>(std::thread::hardware_concurrency())));
-    for (size_t i = 0; i < bitMask.size(); i++) {
-        bitMask[i] = CPU_ISSET(i, &cpuSet);
+    constexpr std::size_t kSetSize = static_cast<std::size_t>(CPU_SETSIZE);
+    std::size_t           nCpuIds  = std::min(static_cast<std::size_t>(std::thread::hardware_concurrency()), kSetSize);
+    for (std::size_t cpu = nCpuIds; cpu < kSetSize; cpu++) {
+        if (CPU_ISSET(cpu, &cpuSet)) {
+            nCpuIds = cpu + 1UZ;
+        }
+    }
+    std::vector<bool> bitMask(nCpuIds);
+    for (std::size_t cpu = 0UZ; cpu < nCpuIds; cpu++) {
+        bitMask[cpu] = CPU_ISSET(cpu, &cpuSet);
     }
     return bitMask;
 }
@@ -229,7 +238,7 @@ requires requires(T value) { value[0]; }
 inline constexpr cpu_set_t getAffinityMask(const T& threadMap) {
     cpu_set_t cpuSet;
     CPU_ZERO(&cpuSet);
-    size_t nMax = std::min(threadMap.size(), static_cast<size_t>(std::thread::hardware_concurrency()));
+    size_t nMax = std::min(threadMap.size(), static_cast<size_t>(CPU_SETSIZE));
     for (size_t i = 0; i < nMax; i++) {
         if (threadMap[i]) {
             CPU_SET(i, &cpuSet);
@@ -285,9 +294,9 @@ inline std::vector<bool> getProcessAffinity(const int pid = detail::getPid()) {
         throw std::system_error(THREAD_UNINITIALISED, thread_exception(), std::format("getProcessAffinity({}) -- invalid pid", pid));
     }
     cpu_set_t cpuSet;
-    if (int rc = sched_getaffinity(pid, sizeof(cpu_set_t), &cpuSet); rc != 0) {
-        const std::vector<bool> mask = detail::getAffinityMask(cpuSet);
-        throw std::system_error(rc, thread_exception(), std::format("getProcessAffinity({}> = {}", pid, mask));
+    if (sched_getaffinity(pid, sizeof(cpu_set_t), &cpuSet) != 0) {
+        const int error = errno;
+        throw std::system_error(error, thread_exception(), std::format("getProcessAffinity({})", pid));
     }
     return detail::getAffinityMask(cpuSet);
 }
@@ -326,8 +335,9 @@ inline constexpr bool setProcessAffinity(const T& threadMap, const int pid = det
         throw std::system_error(THREAD_UNINITIALISED, thread_exception(), std::format("setProcessAffinity(std::vector<bool, {}> = {{{}}}, {})", threadMap.size(), gr::join(threadMap, ", "), pid));
     }
     cpu_set_t cpuSet = detail::getAffinityMask(threadMap);
-    if (int rc = sched_setaffinity(pid, sizeof(cpu_set_t), &cpuSet); rc != 0) {
-        throw std::system_error(rc, thread_exception(), std::format("setProcessAffinity(std::vector<bool, {}> = {{{}}}, {})", threadMap.size(), gr::join(threadMap, ", "), pid));
+    if (sched_setaffinity(pid, sizeof(cpu_set_t), &cpuSet) != 0) {
+        const int error = errno;
+        throw std::system_error(error, thread_exception(), std::format("setProcessAffinity(std::vector<bool, {}> = {{{}}}, {})", threadMap.size(), gr::join(threadMap, ", "), pid));
     }
 
     return true;
@@ -394,8 +404,9 @@ inline struct SchedulingParameter getProcessSchedulingParameter(const int pid = 
     }
     struct sched_param param;
     const int          policy = sched_getscheduler(pid);
-    if (int rc = sched_getparam(pid, &param); rc != 0) {
-        throw std::system_error(rc, thread_exception(), std::format("getProcessSchedulingParameter({}) - sched_getparam error", pid));
+    if (sched_getparam(pid, &param) != 0) {
+        const int error = errno;
+        throw std::system_error(error, thread_exception(), std::format("getProcessSchedulingParameter({}) - sched_getparam error", pid));
     }
     return SchedulingParameter{.policy = detail::getEnumPolicy(policy), .priority = param.sched_priority};
 }
@@ -418,8 +429,9 @@ inline void setProcessSchedulingParameter(Policy scheduler, int priority, const 
         .sched_priority = priority
     };
 
-    if (int rc = sched_setscheduler(pid, scheduler, &param); rc != 0) {
-        throw std::system_error(rc, thread_exception(), std::format("setProcessSchedulingParameter({}, {}, {}) - sched_setscheduler return code: {}", scheduler, priority, pid, rc));
+    if (sched_setscheduler(pid, scheduler, &param) != 0) {
+        const int error = errno;
+        throw std::system_error(error, thread_exception(), std::format("setProcessSchedulingParameter({}, {}, {}) - sched_setscheduler errno: {}", scheduler, priority, pid, error));
     }
 }
 #else
