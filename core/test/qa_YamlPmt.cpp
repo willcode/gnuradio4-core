@@ -1349,3 +1349,76 @@ rates:
         expect(fuzzy_eq(formatResult(yaml::deserialize("value: !!float32 1e3x")), "Error in 1:18: Invalid floating-point-type value '1e3x' (error: trailing characters)"sv));
     };
 };
+
+// counts the single-entry sequences and maps wrapped around the innermost scalar
+std::size_t nestingDepth(const pmt::Value& value) {
+    if (const auto* list = value.get_if<Tensor<pmt::Value>>(); list != nullptr && list->size() == 1UZ) {
+        return 1UZ + nestingDepth(*list->begin());
+    }
+    if (const auto* map = value.get_if<pmt::Value::Map>(); map != nullptr && map->size() == 1UZ) {
+        return 1UZ + nestingDepth(map->begin()->second);
+    }
+    return 0UZ;
+}
+
+// "v: " followed by `levels` flow sequences or maps around the scalar 1
+std::string flowChain(std::size_t levels, bool maps) {
+    std::string text = "v: ";
+    for (std::size_t i = 0UZ; i < levels; ++i) {
+        text += maps ? "{k: " : "[";
+    }
+    text += "1";
+    for (std::size_t i = 0UZ; i < levels; ++i) {
+        text += maps ? "}" : "]";
+    }
+    return text;
+}
+
+// `levels` block maps, the top-level map included, each key indented two spaces past its parent
+std::string blockMapChain(std::size_t levels) {
+    std::string text;
+    for (std::size_t i = 0UZ; i + 1UZ < levels; ++i) {
+        text += std::string(2UZ * i, ' ') + "k:\n";
+    }
+    return text + std::string(2UZ * (levels - 1UZ), ' ') + "k: 1\n";
+}
+
+// the key "v" holding `levels` block sequences, each item indented two spaces past its parent
+std::string blockListChain(std::size_t levels) {
+    std::string text = "v:\n";
+    for (std::size_t i = 1UZ; i < levels; ++i) {
+        text += std::string(2UZ * i, ' ') + "-\n";
+    }
+    return text + std::string(2UZ * levels, ' ') + "- 1\n";
+}
+
+const boost::ut::suite<"nesting depth bound"> _yamlNestingDepth = [] {
+    using namespace boost::ut;
+    static constexpr std::size_t kMax = yaml::detail::ParseContext::kMaxNestingDepth;
+
+    "flow sequences and maps nested to the bound parse"_test = [&] {
+        for (const bool maps : {false, true}) {
+            const auto result = yaml::deserialize(flowChain(kMax - 1UZ, maps));
+            expect(result.has_value()) << formatResult(result);
+            expect(eq(nestingDepth(pmt::Value(result.value_or(gr::property_map{}))), kMax)) << (maps ? "maps" : "sequences");
+        }
+    };
+
+    "block maps and sequences nested to the bound parse"_test = [&] {
+        const auto maps = yaml::deserialize(blockMapChain(kMax));
+        expect(maps.has_value()) << formatResult(maps);
+        expect(eq(nestingDepth(pmt::Value(maps.value_or(gr::property_map{}))), kMax));
+
+        const auto lists = yaml::deserialize(blockListChain(kMax - 1UZ));
+        expect(lists.has_value()) << formatResult(lists);
+        expect(eq(nestingDepth(pmt::Value(lists.value_or(gr::property_map{}))), kMax));
+    };
+
+    "a chain of 20000 opening brackets is refused"_test = [&] {
+        const std::string text   = "v: " + std::string(20'000UZ, '[');
+        const auto        result = yaml::deserialize(text);
+        expect(fatal(!result.has_value())) << "a chain past the bound parsed";
+        // "v: " takes columns 1 to 3; the refusal comes at the first opening bracket past the bound
+        expect(eq(result.error().line, 1UZ) and eq(result.error().column, 3UZ + kMax)) << formatResult(result);
+    };
+};

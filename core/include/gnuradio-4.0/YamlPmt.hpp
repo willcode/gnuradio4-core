@@ -284,9 +284,16 @@ struct ValueParseError {
 };
 
 struct ParseContext {
+    // Deepest nesting of sequences and maps the parser accepts; the top-level map counts as one level.
+    // A graph file takes three levels for each nested subgraph and up to seven for a block whose values are
+    // scalars, flat lists or flat maps. The bound admits 19 nested subgraphs and keeps the recursive descent
+    // on a small, fixed amount of stack for any input.
+    static constexpr std::size_t kMaxNestingDepth = 64UZ;
+
     std::span<const std::string_view> lines;
     std::size_t                       lineIdx   = 0;
     std::size_t                       columnIdx = 0;
+    std::size_t                       depth     = 0; // sequences and maps open at the cursor
 
     std::string_view currentLine() { return lineIdx < lines.size() ? lines[lineIdx] : std::string_view{}; }
 
@@ -393,6 +400,20 @@ struct ParseContext {
     ParseError makeErrorAtColumn(std::string message, std::size_t colIdx) const { return {.line = lineIdx + 1, .column = colIdx + 1, .message = std::move(message)}; }
 
     ParseError makeError(ValueParseError error) const { return {.line = lineIdx + 1, .column = columnIdx + 1 + error.offset, .message = std::move(error.message)}; }
+};
+
+// Holds one level of nesting open for the lifetime of a sequence or map parse.
+struct NestingGuard {
+    ParseContext& ctx;
+
+    explicit NestingGuard(ParseContext& context) : ctx(context) { ++ctx.depth; }
+    ~NestingGuard() { --ctx.depth; }
+    NestingGuard(const NestingGuard&)            = delete;
+    NestingGuard& operator=(const NestingGuard&) = delete;
+
+    [[nodiscard]] bool exceeded() const { return ctx.depth > ParseContext::kMaxNestingDepth; }
+
+    [[nodiscard]] ParseError error(std::size_t openerColumnIdx) const { return ctx.makeErrorAtColumn(std::format("Nesting depth {} exceeds the maximum of {}", ctx.depth, ParseContext::kMaxNestingDepth), openerColumnIdx); }
 };
 
 inline std::vector<std::string_view> split(std::string_view str, std::string_view separator = "\n") {
@@ -986,6 +1007,11 @@ std::expected<pmt::Value, ParseError> parseFlow(ParseContext& ctx, std::string_v
     auto              makeError    = [&](std::string message) -> ReturnType { return std::unexpected(ctx.makeError(std::move(message))); };
     const std::size_t startLineIdx = ctx.lineIdx;
 
+    const NestingGuard nesting(ctx);
+    if (nesting.exceeded()) {
+        return std::unexpected(nesting.error(ctx.columnIdx - 1)); // the caller has consumed the opening bracket or brace
+    }
+
     constexpr char closingChar = Type == FlowType::List ? ']' : '}';
 
     TemporaryResultType result;
@@ -1091,6 +1117,11 @@ inline std::expected<pmt::Value::Map, ParseError> parseMap(ParseContext& ctx, in
         return *ptr;
     }
 
+    const NestingGuard nesting(ctx);
+    if (nesting.exceeded()) {
+        return std::unexpected(nesting.error(ctx.columnIdx));
+    }
+
     pmt::Value::Map map;
     bool            firstLine = true;
 
@@ -1177,6 +1208,11 @@ inline std::expected<pmt::Value, ParseError> parseList(ParseContext& ctx, std::s
         auto l = parseFlow<FlowType::List>(ctx, typeTag, parentIndentLevel);
         ctx.skipToNextLine();
         return l;
+    }
+
+    const NestingGuard nesting(ctx);
+    if (nesting.exceeded()) {
+        return std::unexpected(nesting.error(ctx.columnIdx));
     }
 
     // Use std::list instead of std::vector as a workaround to the ASAN problem with emscripten 4.0.8 due to vector reallocation.
