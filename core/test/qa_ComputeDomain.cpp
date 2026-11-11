@@ -411,6 +411,22 @@ const suite<"ComputeDomain edge"> _edgeTests = [] {
         expect(sink.tagIndices == std::vector{kTagSample}) << "the tag crosses the edge at its sample";
     };
 
+    "an edge takes the compute_domain a block has at a new connection"_test = [] {
+        gr::ComputeRegistry::instance().register_provider("qa-shared-ring", &sharedRingProvider);
+        auto* resource = sharedRingProvider({}, nullptr);
+
+        gr::Graph flow;
+        auto&     source = flow.emplaceBlock<TaggingSource>({{"compute_domain", std::string("gpu:qa-not-registered")}});
+        auto&     sink   = flow.emplaceBlock<RecordingSink>();
+        expect(flow.connect<"out", "in">(source, sink).has_value());
+        expect(fatal(flow.connectPendingEdges()));
+        expect(source.out.dataResource() != resource) << "no provider has the name, and the ring keeps its default";
+
+        expect(fatal(source.set("compute_domain", std::string("gpu:qa-shared-ring"), gr::settings::noWait).has_value()));
+        expect(fatal(flow.reconnectAllEdges()));
+        expect(source.out.dataResource() == resource) << "the corrected name counts";
+    };
+
     "a graph on a device's domain runs with host blocks at its ends"_test = [] {
         gr::ComputeRegistry::instance().register_provider("qa-device-ring", &deviceRingProvider);
         auto* resource = deviceRingProvider({}, nullptr);

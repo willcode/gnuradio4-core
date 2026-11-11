@@ -1016,7 +1016,6 @@ public:
                 std::string domainStr = block.get<std::string>("compute_domain").value_or(std::string{});
                 if (!domainStr.empty() && domainStr != gr::thread_pool::kDefaultIoPoolId && domainStr != gr::thread_pool::kDefaultCpuPoolId && domainStr != "host") {
                     edge._domainStr = std::move(domainStr);
-                    edge._domain    = ComputeDomain::parse(edge._domainStr);
                     return true;
                 }
                 return false;
@@ -1025,12 +1024,10 @@ public:
                 tryResolveFromBlock(*edge._destinationBlock);
             }
         }
-        if (!edge._domainStr.empty()) {
-            edge._domain = ComputeDomain::parse(edge._domainStr); // an edge that moved holds _domainStr at a new address
-        }
         // resolve domain → PMR resource into each resource still unnamed (nullptr); a named one, get_default_resource() included, keeps its value
-        if (edge._domain.kind != "host" && (edge._dataResource == nullptr || edge._tagResource == nullptr)) {
-            if (auto* mr = ComputeRegistry::instance().tryResolve(edge._domain, edge._domain.user)) {
+        const ComputeDomain domain = edge._domainStr.empty() ? edge._domain : ComputeDomain::parse(edge._domainStr); // a block's compute_domain parses into views of edge._domainStr
+        if (domain.kind != "host" && (edge._dataResource == nullptr || edge._tagResource == nullptr)) {
+            if (auto* mr = ComputeRegistry::instance().tryResolve(domain, domain.user)) {
                 const auto* mirrored     = dynamic_cast<const MirroredMemoryResource*>(mr);
                 const bool  hasHostPorts = srcPortResult.value()->domain() == std::string_view(CPU::Name) && dstPortResult.value()->domain() == std::string_view(CPU::Name);
                 // two host ports, message ports included, cannot reach a resource that is not host-accessible; their ring keeps its default
