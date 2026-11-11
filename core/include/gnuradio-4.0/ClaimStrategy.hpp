@@ -310,7 +310,8 @@ public:
             return;
         }
 
-        for (std::size_t seq = offset; seq < offset + nSlotsToClaim; ++seq) {
+        for (std::size_t i = 0UZ; i < nSlotsToClaim; ++i) {
+            const std::size_t seq = offset + i;
             gr::atomic_ref(_availableBuffer[calculateIndex(seq)]).store_release(seq);
         }
 
@@ -354,7 +355,7 @@ private:
     GR_ALWAYS_INLINE std::size_t refreshMinReaderCursor() const noexcept {
         const std::size_t publishCursor = _publishCursor.value();
         const std::size_t minReader     = getMinReaderCursor();
-        gr::atomic_ref(_cachedMinReaderCursor).store_release(std::min(minReader, publishCursor));
+        gr::atomic_ref(_cachedMinReaderCursor).store_release(detail::streamDistance(publishCursor, minReader) > 0 ? minReader : publishCursor);
         return minReader;
     }
 
@@ -368,7 +369,7 @@ private:
         if (readSequences->size() == 1UZ) {
             return readSequences->front()->value();
         }
-        return detail::getMinimumSequence(*readSequences);
+        return detail::getSequenceFurthestBehind(*readSequences, _reserveCursor.value());
     }
 };
 

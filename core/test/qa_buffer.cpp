@@ -1591,6 +1591,36 @@ const boost::ut::suite<"MultiProducerStrategy"> _multiProducerStrategy1 = [] {
         expect(eq(nConsumed, kProducers * kRounds)) << "the consumer must count every published slot";
         expect(eq(strategy._reserveCursor.value(), kProducers * kRounds)) << "each producer claims one slot per round";
     };
+
+    // The next case starts the cursors a few slots before the largest std::size_t. A position wraps to 0 there, as it
+    // wraps at 2^32 where std::size_t has 32 bits.
+    "MultiProducerStrategy - claims that end at or cross the wrap of std::size_t publish every slot"_test = [] {
+        using Strategy = gr::MultiProducerStrategy<std::dynamic_extent, gr::NoWaitStrategy>;
+
+        constexpr std::size_t kSize  = 16UZ;
+        constexpr std::size_t kClaim = 4UZ;
+        constexpr std::size_t kSlots = 3UZ * kSize; // the claims end more than one ring past the wrap
+
+        for (const std::size_t nBeforeWrap : {6UZ * kClaim, 6UZ * kClaim - 2UZ}) { // a claim ends at the wrap; a claim crosses it
+            const std::size_t start = 0UZ - nBeforeWrap;
+            Strategy          strategy(kSize);
+            strategy._reserveCursor.setValue(start);
+            strategy._publishCursor.setValue(start);
+            auto reader = std::make_shared<gr::Sequence>();
+            gr::detail::addSequences(strategy._readSequences, strategy._publishCursor, {reader});
+            strategy.notifyReaderSetChanged();
+
+            for (std::size_t nClaimed = 0UZ; nClaimed < kSlots; nClaimed += kClaim) {
+                const std::optional<std::size_t> claimEnd = strategy.tryNext(kClaim);
+                if (!claimEnd.has_value()) {
+                    break;
+                }
+                strategy.publish(*claimEnd - kClaim, kClaim);
+                reader->setValue(strategy._publishCursor.value());
+            }
+            expect(eq(strategy._publishCursor.value() - start, kSlots)) << std::format("claims of {} slots from {} slots before the wrap", kClaim, nBeforeWrap);
+        }
+    };
 };
 
 const boost::ut::suite<"MultiProducerStrategy wake sequence"> _multiProducerWake = [] {
