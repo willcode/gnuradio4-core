@@ -85,8 +85,9 @@ public:
         return nClaimed >= _size ? 0UZ : _size - nClaimed; // unsigned-safe: a reader cursor ahead of the reserve cursor also lands here
     }
 
-    void publish(std::size_t offset, std::size_t nSlotsToClaim) {
-        const auto sequence = offset + nSlotsToClaim;
+    /// advances the cursor from its own value; a writer that reserved nothing holds no valid offset
+    void publish(std::size_t /*offset*/, std::size_t nSlotsToClaim) {
+        const std::size_t sequence = _publishCursor.value() + nSlotsToClaim;
         _publishCursor.setValue(sequence);
         _reserveCursor = sequence;
         if constexpr (hasSignalAllWhenBlocking<TWaitStrategy>) {
