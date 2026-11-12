@@ -21,6 +21,6 @@ std::unique_ptr<gr::SchedulerModel> makeStaleScheduler(gr::property_map paramete
 std::vector<gr::DeviceUnit> fakeStaleUnits() { return {{"Fake stale unit", "fakestale:index=0"}}; }
 
 const bool listingRegistered [[maybe_unused]]   = gr::globalDeviceListingRegistry().add({.family = "fakestale", .opens = false, .receive = true, .transmit = false, .listUnits = fakeStaleUnits});
-const bool schedulerRegistered [[maybe_unused]] = gr::globalSchedulerRegistry().insert("test::stale_listing_scheduler", "", makeStaleScheduler, 1);
+const bool schedulerRegistered [[maybe_unused]] = gr::globalSchedulerRegistry().insert("test::stale_listing_scheduler", "", makeStaleScheduler, gr::block::kDefaultVersion, {}, 1);
 
 } // namespace

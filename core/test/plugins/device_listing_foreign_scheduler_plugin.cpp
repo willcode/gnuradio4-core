@@ -15,7 +15,7 @@ std::unique_ptr<gr::SchedulerModel> makeForeignScheduler(gr::property_map /*para
 std::vector<gr::DeviceUnit> fakeForeignSchedulerUnits() { return {{"Fake foreign scheduler unit", "fakeforeignscheduler:index=0"}}; }
 
 const bool listingRegistered [[maybe_unused]]   = gr::globalDeviceListingRegistry().add({.family = "fakeforeignscheduler", .opens = false, .receive = true, .transmit = false, .listUnits = fakeForeignSchedulerUnits});
-const bool schedulerRegistered [[maybe_unused]] = gr::globalSchedulerRegistry().insert("test::listing_plugin_foreign_scheduler", "", makeForeignScheduler, 1);
+const bool schedulerRegistered [[maybe_unused]] = gr::globalSchedulerRegistry().insert("test::listing_plugin_foreign_scheduler", "", makeForeignScheduler, gr::block::kDefaultVersion, {}, 1);
 
 gr::plugin<GR_PLUGIN_CURRENT_ABI_VERSION>& foreignSchedulerPlugin() {
     static gr::plugin<GR_PLUGIN_CURRENT_ABI_VERSION> instance;

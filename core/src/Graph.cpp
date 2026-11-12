@@ -18,67 +18,113 @@ Graph::Graph(property_map settings) : gr::Block<Graph>(std::move(settings)), _pl
 }
 
 [[maybe_unused]] std::shared_ptr<BlockModel> const& Graph::emplaceBlock(std::string_view type, property_map initialSettings) {
+    const std::expected<std::shared_ptr<BlockModel>, Error> emplaced = emplaceBlock(type, std::nullopt, std::move(initialSettings));
+    if (!emplaced.has_value()) {
+        throw gr::exception(emplaced.error().message, emplaced.error().sourceLocation);
+    }
+    return _blocks.back(); // addBlock() appended it, and a caller binds to the graph's own entry
+}
+
+std::expected<std::shared_ptr<BlockModel>, Error> Graph::emplaceBlock(std::string_view type, std::optional<block::Version> pinnedVersion, property_map initialSettings) {
+    // addBlock() throws for a setting the block refuses
+    auto add = [this](std::shared_ptr<BlockModel> block) -> std::expected<std::shared_ptr<BlockModel>, Error> {
+        try {
+            return addBlock(std::move(block));
+        } catch (const gr::exception& refusal) {
+            return std::unexpected(Error(refusal));
+        }
+    };
+    if (pinnedVersion.has_value()) {
+        std::expected<std::shared_ptr<BlockModel>, Error> pinned = _pluginLoader->instantiatePinnedOrError(type, *pinnedVersion, initialSettings);
+        if (!pinned.has_value()) {
+            return std::unexpected(pinned.error());
+        }
+        if (*pinned == nullptr) {
+            return std::unexpected(Error(std::format("Cannot create block '{}'", type)));
+        }
+        return add(std::move(*pinned));
+    }
+
     if (type.starts_with("gr::Graph")) {
         // the nested graph inherits this graph's plugin loader, so blocks resolvable here stay
         // resolvable inside the subgraph
         auto subGraphModel = std::unique_ptr<BlockModel>(std::make_unique<GraphWrapper<Graph>>(Graph(*_pluginLoader, std::move(initialSettings))).release());
-        return addBlock(std::move(subGraphModel));
+        return add(std::move(subGraphModel));
     }
 
     // A block built from a YAML definition takes only the parameters the definition exports, since its interior is
     // derived from them, and refuses any other key by name, the caller's `name` included. The exported parameters
     // travel with the instantiation; the label goes through setName(), as the reader applies a file's label, and the
-    // remaining keys load as settings before the block joins the graph. A refused setting throws, and the graph keeps
-    // the blocks it held. A registered or plugin-provided type declares nothing and takes its whole map.
+    // remaining keys load as settings before the block joins the graph. A refused setting is returned, and the graph
+    // keeps the blocks it held. A registered or plugin-provided type declares nothing and takes its whole map.
     detail::RecipeParameterSplit split = detail::splitRecipeParameters(*_pluginLoader, type, std::move(initialSettings));
     if (split.fromDefinition) {
         std::expected<std::shared_ptr<BlockModel>, Error> composite = detail::instantiateRecipe(*_pluginLoader, type, detail::remainingName(split), split);
         if (!composite.has_value()) {
-            throw gr::exception(composite.error().message, composite.error().sourceLocation);
+            return std::unexpected(composite.error());
         }
         if (*composite) {
-            return addBlock(std::move(*composite));
+            return add(std::move(*composite));
         }
     }
 
     initialSettings = std::move(split.remaining);
     if (std::shared_ptr<BlockModel> block_load = _pluginLoader->instantiate(type, initialSettings); block_load) {
-        const std::shared_ptr<BlockModel>& newBlock = addBlock(block_load);
-        return newBlock;
+        return add(block_load);
     } else if (std::shared_ptr<SchedulerModel> scheduler_load = _pluginLoader->instantiateScheduler(type, initialSettings); scheduler_load) {
-        const std::shared_ptr<BlockModel>& newBlock = addBlock(SchedulerModel::asBlockModelPtr(scheduler_load));
-        return newBlock;
+        return add(SchedulerModel::asBlockModelPtr(scheduler_load));
     }
-    throw gr::exception(std::format("Cannot create block '{}'", type));
+    return std::unexpected(Error(std::format("Cannot create block '{}'", type)));
 }
 
 std::pair<std::shared_ptr<BlockModel>, std::shared_ptr<BlockModel>> Graph::replaceBlock(std::string_view uniqueName, std::string_view type, const property_map& properties) {
+    std::expected<std::pair<std::shared_ptr<BlockModel>, std::shared_ptr<BlockModel>>, Error> replaced = replaceBlock(uniqueName, type, std::nullopt, properties);
+    if (!replaced.has_value()) {
+        throw gr::exception(replaced.error().message, replaced.error().sourceLocation);
+    }
+    return std::move(*replaced);
+}
+
+std::expected<std::pair<std::shared_ptr<BlockModel>, std::shared_ptr<BlockModel>>, Error> Graph::replaceBlock(std::string_view uniqueName, std::string_view type, std::optional<block::Version> pinnedVersion, const property_map& properties) {
     auto found = std::ranges::find_if(_blocks, [&uniqueName](const auto& block) { return block->uniqueName() == uniqueName; });
     if (found == _blocks.end()) {
-        throw gr::exception(std::format("Block {} was not found in {}", uniqueName, this->unique_name));
+        return std::unexpected(Error(std::format("Block {} was not found in {}", uniqueName, this->unique_name)));
     }
     if (std::ranges::any_of(_exportedPorts, [&uniqueName](const ExportedPort& exported) { return exported.blockName == uniqueName; })) {
-        throw gr::exception(std::format("Block {} in {} exports a port and cannot be replaced", uniqueName, this->unique_name));
+        return std::unexpected(Error(std::format("Block {} in {} exports a port and cannot be replaced", uniqueName, this->unique_name)));
     }
     const std::shared_ptr<BlockModel> replaced = *found;
 
     // the replacement is built as emplaceBlock() builds a new block
-    std::shared_ptr<BlockModel>  newBlock;
-    detail::RecipeParameterSplit split = detail::splitRecipeParameters(*_pluginLoader, type, properties);
-    if (split.fromDefinition) {
-        std::expected<std::shared_ptr<BlockModel>, Error> composite = detail::instantiateRecipe(*_pluginLoader, type, detail::remainingName(split), split);
-        if (!composite.has_value()) {
-            throw gr::exception(composite.error().message, composite.error().sourceLocation);
+    // a pinned replacement takes the registered version the caller named, and never a neighboring one
+    std::shared_ptr<BlockModel> newBlock;
+    if (pinnedVersion.has_value()) {
+        std::expected<std::shared_ptr<BlockModel>, Error> pinned = _pluginLoader->instantiatePinnedOrError(type, *pinnedVersion, properties);
+        if (!pinned.has_value()) {
+            return std::unexpected(pinned.error());
         }
-        newBlock = std::move(*composite);
+        newBlock = std::move(*pinned);
+    } else {
+        detail::RecipeParameterSplit split = detail::splitRecipeParameters(*_pluginLoader, type, properties);
+        if (split.fromDefinition) {
+            std::expected<std::shared_ptr<BlockModel>, Error> composite = detail::instantiateRecipe(*_pluginLoader, type, detail::remainingName(split), split);
+            if (!composite.has_value()) {
+                return std::unexpected(composite.error());
+            }
+            newBlock = std::move(*composite);
+        }
+        if (!newBlock) {
+            newBlock = _pluginLoader->instantiate(type, split.remaining);
+        }
     }
     if (!newBlock) {
-        newBlock = _pluginLoader->instantiate(type, split.remaining);
+        return std::unexpected(Error(std::format("Can not create block {}", type)));
     }
-    if (!newBlock) {
-        throw gr::exception(std::format("Can not create block {}", type));
+    try {
+        newBlock->init(_progress, this->compute_domain); // a setting can size a port collection
+    } catch (const gr::exception& refusal) {
+        return std::unexpected(Error(refusal));
     }
-    newBlock->init(_progress, this->compute_domain); // a setting can size a port collection
 
     // Each port of the replaced block that an edge names pairs with one port of the new block. All pairs are checked
     // before any buffer moves.
@@ -87,34 +133,39 @@ std::pair<std::shared_ptr<BlockModel>, std::shared_ptr<BlockModel>> Graph::repla
         DynamicPort* newPort;
     };
     std::vector<PortPair> pairs;
-    auto                  pairPort = [&](const PortDefinition& definition, bool isOutput) {
+    auto                  pairPort = [&](const PortDefinition& definition, bool isOutput) -> std::expected<void, Error> {
         auto replacedPort = isOutput ? replaced->dynamicOutputPort(definition) : replaced->dynamicInputPort(definition);
         auto newPort      = isOutput ? newBlock->dynamicOutputPort(definition) : newBlock->dynamicInputPort(definition);
         if (!replacedPort || !newPort) {
-            throw gr::exception(std::format("Block {} cannot replace {} in {}: {}", type, uniqueName, this->unique_name, (!newPort ? newPort.error() : replacedPort.error()).message));
+            return std::unexpected(Error(std::format("Block {} cannot replace {} in {}: {}", type, uniqueName, this->unique_name, (!newPort ? newPort.error() : replacedPort.error()).message)));
         }
         if (auto exchange = (*replacedPort)->checkHandlerExchange(**newPort); !exchange) {
-            throw gr::exception(std::format("Block {} cannot replace {} in {}: {}", type, uniqueName, this->unique_name, exchange.error().message));
+            return std::unexpected(Error(std::format("Block {} cannot replace {} in {}: {}", type, uniqueName, this->unique_name, exchange.error().message)));
         }
         if ((*replacedPort)->domain() != (*newPort)->domain()) {
-            throw gr::exception(std::format("Block {} cannot replace {} in {}: port {} is in domain {}, not {}", type, uniqueName, this->unique_name, (*newPort)->metaInfo.name, (*newPort)->domain(), (*replacedPort)->domain()));
+            return std::unexpected(Error(std::format("Block {} cannot replace {} in {}: port {} is in domain {}, not {}", type, uniqueName, this->unique_name, (*newPort)->metaInfo.name, (*newPort)->domain(), (*replacedPort)->domain())));
         }
         for (const PortPair& pair : pairs) {
             if ((pair.replacedPort == *replacedPort) != (pair.newPort == *newPort)) {
-                throw gr::exception(std::format("Block {} cannot replace {} in {}: two edges name one port on one block and two ports on the other", type, uniqueName, this->unique_name));
+                return std::unexpected(Error(std::format("Block {} cannot replace {} in {}: two edges name one port on one block and two ports on the other", type, uniqueName, this->unique_name)));
             }
         }
         if (std::ranges::none_of(pairs, [&replacedPort](const PortPair& pair) { return pair.replacedPort == *replacedPort; })) {
             pairs.push_back({*replacedPort, *newPort});
         }
+        return {};
     };
 
     for (const Edge& edge : _edges) {
         if (edge._sourceBlock == replaced) {
-            pairPort(edge._sourcePortDefinition, true);
+            if (std::expected<void, Error> paired = pairPort(edge._sourcePortDefinition, true); !paired.has_value()) {
+                return std::unexpected(paired.error());
+            }
         }
         if (edge._destinationBlock == replaced) {
-            pairPort(edge._destinationPortDefinition, false);
+            if (std::expected<void, Error> paired = pairPort(edge._destinationPortDefinition, false); !paired.has_value()) {
+                return std::unexpected(paired.error());
+            }
         }
     }
 
@@ -134,7 +185,7 @@ std::pair<std::shared_ptr<BlockModel>, std::shared_ptr<BlockModel>> Graph::repla
     linkSettings(*newBlock);
     sizeUnconnectedOptionalOutputs(*newBlock);
 
-    return {replaced, newBlock};
+    return std::pair{replaced, newBlock};
 }
 
 namespace {

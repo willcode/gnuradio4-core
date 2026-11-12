@@ -9,6 +9,8 @@ struct PreviousSchedulerPlugin final : gr_plugin_base {
     std::unique_ptr<gr::BlockModel>     createBlock(std::string_view, const gr::property_map&) override { return {}; }
     std::vector<std::string>            availableSchedulers() const override { return {"test::previous_plugin_scheduler"}; }
     std::unique_ptr<gr::SchedulerModel> createScheduler(std::string_view, const gr::property_map&) override { return std::make_unique<gr::SchedulerWrapper<gr::scheduler::Simple<>>>(); }
+    std::vector<gr::block::Version>     blockVersions(std::string_view) const override { return {}; }
+    std::unique_ptr<gr::BlockModel>     createPinnedBlock(std::string_view, gr::block::Version, const gr::property_map&) override { return {}; }
 };
 } // namespace
 

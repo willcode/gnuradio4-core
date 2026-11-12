@@ -11,11 +11,13 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <memory_resource>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -279,6 +281,37 @@ struct LoaderCanary : gr::Block<LoaderCanary> {
 
     [[nodiscard]] constexpr float processOne() const noexcept { return 0.0f; }
 };
+
+// the older revision of a block registered twice, so a message can pin one of the two
+struct VersionedV1 : gr::Block<VersionedV1> {
+    static constexpr gr::block::Status  status{.deprecated = true};
+    static constexpr gr::block::Version version = 1U;
+
+    gr::PortIn<float>  in;
+    gr::PortOut<float> out;
+
+    GR_MAKE_REFLECTABLE(VersionedV1, in, out);
+
+    [[nodiscard]] constexpr float processOne(float value) const noexcept { return value; }
+};
+
+struct VersionedV2 : gr::Block<VersionedV2> {
+    static constexpr gr::block::Version version = 2U;
+
+    gr::PortIn<float>  in;
+    gr::PortOut<float> out;
+
+    GR_MAKE_REFLECTABLE(VersionedV2, in, out);
+
+    [[nodiscard]] constexpr float processOne(float value) const noexcept { return value; }
+};
+
+constexpr std::string_view kVersionedType = "qa_edit::Versioned";
+
+template<typename TBlock>
+bool insertVersioned(gr::BlockRegistry& registry) {
+    return registry.insert(gr::meta::type_name<TBlock>(), kVersionedType, [](gr::property_map params) -> std::unique_ptr<gr::BlockModel> { return std::make_unique<gr::BlockWrapper<TBlock>>(std::move(params)); }, gr::block::versionOf<TBlock>(), gr::block::statusOf<TBlock>());
+}
 
 using TestScheduler = gr::scheduler::Simple<gr::scheduler::ExecutionPolicy::multi_threaded>;
 
@@ -736,6 +769,8 @@ void registerTestBlocks() {
         std::ignore = gr::globalBlockRegistry().insert<ConstructionCounter>();
         std::ignore = gr::globalBlockRegistry().insert<CountedTunable>();
         std::ignore = gr::globalBlockRegistry().insert<RacingStage>();
+        std::ignore = insertVersioned<VersionedV1>(gr::globalBlockRegistry());
+        std::ignore = insertVersioned<VersionedV2>(gr::globalBlockRegistry());
         return true;
     }();
     std::ignore = registered;
@@ -743,6 +778,16 @@ void registerTestBlocks() {
 
 // formats a port as the edge formatter prints it; the '/' keeps one block name from matching inside a longer one
 [[nodiscard]] std::string portOf(std::string_view blockName, std::string_view port) { return std::format("{}/{}", blockName, port); }
+
+[[nodiscard]] std::vector<const gr::BlockModel*> blocksOfType(const gr::Graph& graph, std::string_view typeFragment) {
+    std::vector<const gr::BlockModel*> found;
+    for (const auto& block : graph.blocks()) {
+        if (block->typeName().find(typeFragment) != std::string_view::npos) {
+            found.push_back(block.get());
+        }
+    }
+    return found;
+}
 
 [[nodiscard]] bool awaitReply(gr::MsgPortIn& port, std::string_view endpoint) {
     for (std::size_t i = 0UZ; i < 3000UZ; ++i) {
@@ -1349,6 +1394,53 @@ const boost::ut::suite<"graph editing"> graphEditTests = [] {
         expect(eq(refused.namesAfter, refused.namesBefore)) << "the refused subgraph is in the graph";
     };
 
+    // a graph file can pin the block version it names. A graph edited at runtime pins through the message that
+    // emplaces or replaces a block, and the next save writes the pinned version of an instance
+    "a block emplaced or replaced by message takes the version it pins, and a pin no registration holds is reported and changes nothing"_test = [] {
+        qa_edit::registerTestBlocks();
+
+        std::string            spareA;
+        std::string            spareB;
+        qa_edit::TestScheduler scheduler;
+        {
+            gr::Graph flow;
+            auto&     source = flow.emplaceBlock<qa_edit::Source>();
+            auto&     sink   = flow.emplaceBlock<qa_edit::Sink>();
+            expect(flow.connect<"out", "in">(source, sink).has_value());
+            spareA = flow.emplaceBlock<qa_edit::Tunable>().unique_name.value();
+            spareB = flow.emplaceBlock<qa_edit::Tunable>().unique_name.value();
+            expect(scheduler.exchange(std::move(flow)).has_value());
+        }
+
+        gr::MsgPortOut toScheduler;
+        gr::MsgPortIn  fromScheduler;
+        expect(toScheduler.connect(scheduler.msgIn).has_value());
+        expect(scheduler.msgOut.connect(fromScheduler).has_value());
+
+        expect(scheduler.changeStateTo(INITIALISED).has_value());
+        expect(scheduler.changeStateTo(RUNNING).has_value());
+
+        const std::string versionedType{qa_edit::kVersionedType};
+        qa_edit::sendMessage(toScheduler, gr::scheduler::property::kEmplaceBlock, {{"yaml", std::format("id: {}\nversion: 1\n", versionedType)}});
+        qa_edit::sendMessage(toScheduler, gr::scheduler::property::kEmplaceBlock, {{"type", versionedType}, {"version", gr::Size_t(1)}});
+        qa_edit::sendMessage(toScheduler, gr::scheduler::property::kReplaceBlock, {{"uniqueName", spareA}, {"type", versionedType}, {"version", gr::Size_t(1)}});
+        qa_edit::sendMessage(toScheduler, gr::scheduler::property::kEmplaceBlock, {{"yaml", std::format("id: {}\nversion: 9\n", versionedType)}});
+        qa_edit::sendMessage(toScheduler, gr::scheduler::property::kReplaceBlock, {{"uniqueName", spareB}, {"type", versionedType}, {"version", gr::Size_t(9)}});
+
+        expect(!qa_edit::awaitError(fromScheduler, gr::scheduler::property::kBlockEmplaced).empty()) << "an emplacement pinned to a version no registration holds must be reported";
+        expect(!qa_edit::awaitError(fromScheduler, gr::scheduler::property::kBlockReplaced).empty()) << "a replacement pinned to a version no registration holds must be reported";
+
+        const std::vector<const gr::BlockModel*> versioned = qa_edit::blocksOfType(scheduler.graph(), "Versioned");
+        expect(fatal(eq(versioned.size(), 3UZ))) << "the three honored pins must each add one block, and the two refused ones none";
+        for (const gr::BlockModel* block : versioned) {
+            expect(eq(block->version(), gr::block::Version{1U})) << "the newest registered version was taken instead of the one the message pinned";
+            expect(block->pinnedVersion() == std::optional<gr::block::Version>{1U}) << "the instance did not record the pin, so the next save would drop it";
+        }
+        expect(eq(qa_edit::blocksOfType(scheduler.graph(), "Tunable").size(), 1UZ)) << "the replaced block must go and the one whose replacement was refused must stay";
+
+        expect(scheduler.changeStateTo(REQUESTED_STOP).has_value());
+    };
+
     "a subgraph emplaced by name inherits its parent's plugin loader"_test = [] {
         gr::BlockRegistry     localRegistry;
         gr::SchedulerRegistry localSchedulers;
@@ -1610,6 +1702,40 @@ const boost::ut::suite<"graph editing"> graphEditTests = [] {
         auto [oldBlock, newBlock] = flow.replaceBlock(stage.unique_name, gr::meta::type_name<qa_edit::Tunable>(), {});
         expect(fatal(newBlock != nullptr)) << "the replacement was refused after the span ended";
         expect(!stage.in.isConnected()) << "the replaced block still reads the source";
+    };
+
+    "the forms that take a pin return each refusal and leave the graph as it was"_test = [] {
+        qa_edit::registerTestBlocks();
+        const std::string tunableType{gr::meta::type_name<qa_edit::Tunable>()};
+
+        gr::Graph flow;
+        auto      wrapper  = std::make_shared<gr::GraphWrapper<gr::Graph>>();
+        auto&     inner    = *wrapper->graph();
+        auto&     exported = inner.emplaceBlock<qa_edit::Tunable>();
+        std::ignore        = flow.addBlock(wrapper);
+        expect(fatal(wrapper->exportPort(true, exported.unique_name, gr::PortDirection::OUTPUT, "out", "out").has_value()));
+
+        std::expected<std::pair<std::shared_ptr<gr::BlockModel>, std::shared_ptr<gr::BlockModel>>, gr::Error> replaced;
+        expect(nothrow([&] { replaced = inner.replaceBlock(exported.unique_name, tunableType, std::nullopt, {}); }));
+        expect(!replaced.has_value()) << "a block whose port the graph exports is refused";
+
+        auto& source = inner.emplaceBlock<qa_edit::Source>();
+        auto& stage  = inner.emplaceBlock<qa_edit::Tunable>();
+        expect(inner.connect<"out", "in">(source, stage).has_value());
+        const std::string namesBefore = qa_edit::blockNames(inner);
+
+        expect(nothrow([&] { replaced = inner.replaceBlock(stage.unique_name, gr::meta::type_name<qa_edit::Source>(), std::nullopt, {}); }));
+        expect(!replaced.has_value()) << "a replacement that lacks a port an edge names is refused";
+
+        expect(nothrow([&] { replaced = inner.replaceBlock(stage.unique_name, tunableType, std::nullopt, {{"gian", 2.0f}}); }));
+        expect(!replaced.has_value() && replaced.error().message.contains("gian")) << "a replacement with a setting it does not declare is refused";
+
+        std::expected<std::shared_ptr<gr::BlockModel>, gr::Error> emplaced;
+        expect(nothrow([&] { emplaced = inner.emplaceBlock(tunableType, std::nullopt, {{"gian", 2.0f}}); }));
+        expect(!emplaced.has_value() && emplaced.error().message.contains("gian")) << "a block with a setting it does not declare is refused";
+
+        expect(eq(qa_edit::blockNames(inner), namesBefore)) << "a refusal changed the blocks";
+        expect(eq(inner.edges()[0UZ].destinationBlock()->uniqueName(), std::string_view(stage.unique_name))) << "a refusal repointed an edge";
     };
 #endif
 
