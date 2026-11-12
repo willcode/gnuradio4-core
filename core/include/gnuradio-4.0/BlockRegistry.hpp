@@ -9,8 +9,10 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <gnuradio-4.0/config.hpp>
 #include <gnuradio-4.0/meta/utils.hpp>
@@ -49,6 +51,34 @@ using namespace std::string_literals;
 using namespace std::string_view_literals;
 
 using BlockFactory = std::unique_ptr<BlockModel> (*)(property_map);
+
+namespace detail {
+
+/// How one registration of a key at one version fares against the registrations filed under that key.
+enum class Claim : std::uint8_t {
+    Added,    ///< no registration held the version, and this one holds it
+    Repeated, ///< the registration that holds the version was offered again
+    Refused,  ///< another registration holds the version and keeps it
+};
+
+/**
+ * @brief Files `offered` under `version` unless a registration holds that version already.
+ *
+ * Every registration of a block goes through this rule: a registry files its keys with it, and the plugin loader
+ * files the keys its plugins offer with it. The first registration of a key at a version holds it. `isSame` tells a
+ * repeat of the holder from another registration, which is refused and leaves the holder in place. The other versions
+ * of the key are untouched either way.
+ */
+template<typename TEntry, typename TSame>
+[[nodiscard]] Claim claimVersion(std::map<block::Version, TEntry>& versions, block::Version version, const TEntry& offered, TSame&& isSame) {
+    const auto [held, added] = versions.try_emplace(version, offered);
+    if (added) {
+        return Claim::Added;
+    }
+    return isSame(held->second, offered) ? Claim::Repeated : Claim::Refused;
+}
+
+} // namespace detail
 
 /**
  * @brief What a generated definition unit exports beside its factory.
@@ -108,10 +138,22 @@ class GeneralRegistry {
         std::uint8_t                    abiVersion     = 0;
     };
 
-    /// `TVersions` holds every version registered under one key, oldest first. Two registrations of one key and one
-    /// version collide, the last winning.
+    /// `TVersions` holds every version registered under one key, oldest first. The first registration of a key at a
+    /// version holds that version (`detail::claimVersion()`).
     using TVersions = std::map<block::Version, TVersionHandler>;
 
+public:
+    using Factory = decltype(this_t::factoryProto)*;
+
+    /// A registration refused because an earlier registration holds its key at its version.
+    struct Refusal {
+        std::string    key;
+        block::Version version = block::kDefaultVersion;
+        Factory        refused = nullptr; ///< the factory the refused registration offered
+        Factory        holder  = nullptr; ///< the factory of the registration that holds the key at that version
+    };
+
+private:
     // `_blockTypeHandlers`, `_generation` and `_abiVersions` keep the layout of a registry that records one factory per
     // key. A shared object built against that layout inserts into them through its own inline copy of `insert()`, and a
     // loader refuses it. `_versions` holds every version of a key. A host built against that layout cannot load a
@@ -121,6 +163,7 @@ class GeneralRegistry {
     std::size_t                                            _generation = 0UZ;
     std::map<std::string, RecordedAbiVersion, std::less<>> _abiVersions;
     std::map<std::string, TVersions, std::less<>>          _versions;
+    std::vector<Refusal>                                   _refused;
 
     [[nodiscard]] const TVersionHandler* versionHandlerFor(std::string_view blockName, block::Version version) const {
         const auto versionsIt = _versions.find(blockName);
@@ -131,12 +174,18 @@ class GeneralRegistry {
         return versionIt == versionsIt->second.cend() ? nullptr : std::addressof(versionIt->second);
     }
 
-    /// files `entry` under `key` at `version` and points the key's handler at the factory of its newest version
-    bool addVersion(std::string_view key, block::Version version, const TVersionHandler& entry) {
-        auto [versionsIt, keyAdded]                          = _versions.try_emplace(std::string(key));
-        const bool versionAdded                              = versionsIt->second.insert_or_assign(version, entry).second;
-        _blockTypeHandlers[versionsIt->first].createFunction = std::prev(versionsIt->second.cend())->second.createFunction;
-        return keyAdded || versionAdded;
+    /// files `entry` under `key` at `version` by `detail::claimVersion()`, counting an addition and recording a refusal;
+    /// an addition points the key's handler at the factory of its newest version
+    detail::Claim claim(std::string_view key, block::Version version, const TVersionHandler& entry) {
+        auto [versions, isNewKey]   = _versions.try_emplace(std::string(key));
+        const detail::Claim outcome = detail::claimVersion(versions->second, version, entry, [](const TVersionHandler& held, const TVersionHandler& offered) { return held.createFunction == offered.createFunction; });
+        if (outcome == detail::Claim::Added) {
+            ++_generation;
+            _blockTypeHandlers[versions->first].createFunction = std::prev(versions->second.cend())->second.createFunction;
+        } else if (outcome == detail::Claim::Refused) {
+            _refused.push_back({.key = versions->first, .version = version, .refused = entry.createFunction, .holder = versions->second.at(version).createFunction});
+        }
+        return outcome;
     }
 
 public:
@@ -154,38 +203,48 @@ public:
     GeneralRegistry(const this_t& other)            = delete;
     GeneralRegistry& operator=(const this_t& other) = delete;
 
-    GeneralRegistry(this_t&& other) noexcept : _blockTypeHandlers(std::exchange(other._blockTypeHandlers, {})), _abiVersions(std::exchange(other._abiVersions, {})), _versions(std::exchange(other._versions, {})) {}
+    GeneralRegistry(this_t&& other) noexcept : _blockTypeHandlers(std::exchange(other._blockTypeHandlers, {})), _abiVersions(std::exchange(other._abiVersions, {})), _versions(std::exchange(other._versions, {})), _refused(std::exchange(other._refused, {})) {}
     GeneralRegistry& operator=(this_t&& other) noexcept {
         auto tmp = std::move(other);
         std::swap(_blockTypeHandlers, tmp._blockTypeHandlers);
         std::swap(_abiVersions, tmp._abiVersions);
         std::swap(_versions, tmp._versions);
+        std::swap(_refused, tmp._refused);
         return *this;
     }
     ~GeneralRegistry() = default;
 
 #ifdef GR_ENABLE_BLOCK_REGISTRY
-    /// Adds an entry a generated definition unit already produced: nothing here names the block type. The entry
-    /// records `abiVersion`. Its default argument is evaluated at the call site. The entry therefore records the
-    /// `GR_PLUGIN_CURRENT_ABI_VERSION` of the translation unit that registers, whichever copy of this function runs.
-    /// Reports whether it added anything: a key, or a version under an existing key.
+    /**
+     * @brief Adds an entry a generated definition unit already produced: nothing here names the block type.
+     *
+     * The entry is filed under its key and, when it has one, its alias, each at `version`. Each of the two keys follows
+     * `detail::claimVersion()`: the first registration of a key at a version holds it, the same factory offered again
+     * adds nothing, and another factory is refused and recorded in `refused()`. A key names the alias of the first
+     * registration that holds both the key and the alias. A key the entry is not refused under records `abiVersion`. Its
+     * default argument is evaluated at the call site. The entry therefore records the `GR_PLUGIN_CURRENT_ABI_VERSION` of
+     * the translation unit that registers, whichever copy of this function runs. Returns whether it added a key or a
+     * version.
+     */
     bool insert(std::string_view name, std::string_view alias, decltype(this_t::factoryProto)* factory, block::Version version = block::kDefaultVersion, block::Status status = {}, std::uint8_t abiVersion = GR_PLUGIN_CURRENT_ABI_VERSION) {
         const TVersionHandler entry{.createFunction = factory, .status = status};
 
-        const bool nameAdded                        = addVersion(name, version, entry);
-        _blockTypeHandlers.find(name)->second.alias = std::string(alias); // the last registration of a key names its alias
-        _abiVersions.insert_or_assign(std::string(name), RecordedAbiVersion{.createFunction = factory, .abiVersion = abiVersion});
-        ++_generation;
-
-        bool aliasAdded = false;
-        if (!alias.empty()) {
-            // the alias entry carries no alias of its own: typeName() reads the alias off the key it was asked about
-            aliasAdded = addVersion(alias, version, entry);
-            _abiVersions.insert_or_assign(std::string(alias), RecordedAbiVersion{.createFunction = factory, .abiVersion = abiVersion});
-            ++_generation;
+        const detail::Claim nameClaim = claim(name, version, entry);
+        bool                added     = nameClaim == detail::Claim::Added;
+        if (nameClaim != detail::Claim::Refused) {
+            _abiVersions.insert_or_assign(std::string(name), RecordedAbiVersion{.createFunction = factory, .abiVersion = abiVersion});
         }
-
-        return nameAdded || aliasAdded;
+        if (!alias.empty()) {
+            const detail::Claim aliasClaim = claim(alias, version, entry);
+            added                          = added || aliasClaim == detail::Claim::Added;
+            if (aliasClaim != detail::Claim::Refused) {
+                _abiVersions.insert_or_assign(std::string(alias), RecordedAbiVersion{.createFunction = factory, .abiVersion = abiVersion});
+            }
+            if (std::string& named = _blockTypeHandlers.find(name)->second.alias; named.empty() && nameClaim != detail::Claim::Refused && aliasClaim != detail::Claim::Refused) {
+                named = std::string(alias);
+            }
+        }
+        return added;
     }
 
     template<BlockLike TBlock>
@@ -258,8 +317,17 @@ public:
         return {view.begin(), view.end()};
     }
 
-    /// increments once per registered key, whether the key is new or replaces one already held
+    /// increments once for each key, and each version under a key, that a registration adds
     [[nodiscard]] std::size_t generation() const noexcept { return _generation; }
+
+    /// every registration this registry refused, in the order they were offered
+    [[nodiscard]] const std::vector<Refusal>& refused() const noexcept { return _refused; }
+
+    /// the factory of the registration that holds `blockName` at `version`, null when none holds it
+    [[nodiscard]] Factory factoryFor(std::string_view blockName, block::Version version) const {
+        const TVersionHandler* entry = versionHandlerFor(blockName, version);
+        return entry == nullptr ? nullptr : entry->createFunction;
+    }
 
     [[nodiscard]] bool contains(std::string_view blockName) const { return _blockTypeHandlers.contains(blockName); }
 
@@ -285,23 +353,38 @@ public:
     /// the registry holds only what is registered after this call.
     [[nodiscard]] Entries takeEntries() { return {.handlers = std::exchange(_blockTypeHandlers, {}), .abiVersions = std::exchange(_abiVersions, {}), .versions = std::exchange(_versions, {})}; }
 
-    /// Puts back the entries `takeEntries()` returned. With `keepRegistered`, an entry registered since then stays and
-    /// replaces a taken one under the same key. Without it, every such entry is dropped.
+    /// Puts back the entries `takeEntries()` returned. With `keepRegistered`, each entry registered since then follows
+    /// `detail::claimVersion()` after the taken ones. It stays where no taken entry holds its key at its version. Where
+    /// one does, the entry is refused and recorded in `refused()`. A key whose every version stays keeps its recorded ABI
+    /// version. It also keeps its alias where no version of the alias was refused, as in `insert()`. Without
+    /// `keepRegistered`, every such entry is dropped.
     void restoreEntries(Entries taken, bool keepRegistered) {
-        if (keepRegistered) {
-            for (auto& [key, handler] : _blockTypeHandlers) {
-                taken.handlers.insert_or_assign(key, std::move(handler));
-            }
-            for (const auto& [key, recorded] : _abiVersions) {
-                taken.abiVersions.insert_or_assign(key, recorded);
-            }
-            for (auto& [key, versions] : _versions) {
-                taken.versions.insert_or_assign(key, std::move(versions));
+        std::map<std::string, TTypeHandler, std::less<>>       registeredHandlers = std::exchange(_blockTypeHandlers, std::move(taken.handlers));
+        std::map<std::string, RecordedAbiVersion, std::less<>> registeredVersions = std::exchange(_abiVersions, std::move(taken.abiVersions));
+        std::map<std::string, TVersions, std::less<>>          registered         = std::exchange(_versions, std::move(taken.versions));
+        if (!keepRegistered) {
+            return;
+        }
+        std::set<std::string, std::less<>> refusedKeys;
+        for (const auto& [key, versions] : registered) {
+            for (const auto& [version, entry] : versions) {
+                if (claim(key, version, entry) == detail::Claim::Refused) {
+                    refusedKeys.insert(key);
+                }
             }
         }
-        _blockTypeHandlers = std::move(taken.handlers);
-        _abiVersions       = std::move(taken.abiVersions);
-        _versions          = std::move(taken.versions);
+        for (const auto& [key, versions] : registered) {
+            if (versions.empty() || refusedKeys.contains(key)) {
+                continue;
+            }
+            const std::string alias = registeredHandlers[key].alias;
+            if (std::string& named = _blockTypeHandlers.find(key)->second.alias; named.empty() && !refusedKeys.contains(alias)) {
+                named = alias;
+            }
+            if (const auto recorded = registeredVersions.find(key); recorded != registeredVersions.end()) {
+                _abiVersions.insert_or_assign(key, recorded->second);
+            }
+        }
     }
 
     std::string typeName(const std::shared_ptr<BlockModel>& block) {
@@ -318,9 +401,20 @@ public:
             return;
         }
 
-        _blockTypeHandlers.insert(anotherRegistry._blockTypeHandlers.cbegin(), anotherRegistry._blockTypeHandlers.cend());
+        // each entry of the other registry is a later registration of its key and version
+        for (const auto& [key, versions] : anotherRegistry._versions) {
+            bool heldAll = true;
+            for (const auto& [version, entry] : versions) {
+                heldAll = claim(key, version, entry) != detail::Claim::Refused && heldAll;
+            }
+            const auto other = anotherRegistry._blockTypeHandlers.find(key);
+            if (heldAll && !versions.empty() && other != anotherRegistry._blockTypeHandlers.end()) {
+                if (std::string& named = _blockTypeHandlers.find(key)->second.alias; named.empty()) {
+                    named = other->second.alias;
+                }
+            }
+        }
         _abiVersions.insert(anotherRegistry._abiVersions.cbegin(), anotherRegistry._abiVersions.cend());
-        _versions.insert(anotherRegistry._versions.cbegin(), anotherRegistry._versions.cend());
     }
 };
 

@@ -155,5 +155,29 @@ std::string lastSharedLibraryError() {
     }
     return reason;
 }
+// the module's file name, in the active code page, which every path the loader holds uses; empty when the linker names
+// no module, and empty also when a character has no mapping in that code page
+std::string fileHoldingCode(const void* address) {
+    HMODULE module = nullptr;
+    if (address == nullptr || ::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(address), &module) == 0) {
+        return {};
+    }
+    std::wstring name(MAX_PATH, wchar_t{});
+    for (;;) {
+        const DWORD n = ::GetModuleFileNameW(module, name.data(), static_cast<DWORD>(name.size()));
+        if (n == 0UL) {
+            return {};
+        }
+        if (n < name.size()) {
+            name.resize(n);
+            try {
+                return std::filesystem::path(name).string();
+            } catch (const std::system_error&) {
+                return {};
+            }
+        }
+        name.resize(name.size() * 2);
+    }
+}
 } // namespace gr::detail
 #endif

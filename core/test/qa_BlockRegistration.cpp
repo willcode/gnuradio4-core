@@ -270,11 +270,12 @@ const boost::ut::suite<"block status and version"> blockStatusTests = [] {
         expect(!registry.status("qa::NoSuchBlock", 1U).has_value());
     };
 
-    "one key and one version registered twice is the collision it always was: the last wins"_test = [] {
+    "the same factory registered again under its key and version is a repeat, not a refusal"_test = [] {
         gr::BlockRegistry registry;
         expect(qa_registration::insertAs<qa_registration::FilterV1>(registry, "qa::Filter"));
         expect(!qa_registration::insertAs<qa_registration::FilterV1>(registry, "qa::Filter")) << "nothing new";
         expect(eq(registry.versions("qa::Filter").size(), 1UZ));
+        expect(that % registry.refused().empty());
     };
 
 };

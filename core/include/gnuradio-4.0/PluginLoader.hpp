@@ -3,10 +3,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
+#include <map>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -14,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -65,6 +70,21 @@ struct DataCacheDirectory {
  * the loader makes the directory on first use.
  */
 [[nodiscard]] DataCacheDirectory dataCacheDirectory();
+
+/**
+ * @brief A registration a file offered while an earlier registration in the search order holds its key at its version.
+ *
+ * The search order is the block registry, which holds the program's own blocks and then the block libraries in the
+ * order they loaded, then the plugins in the order they loaded, then the YAML definitions in the order they were read.
+ * The first registration of a key at a version in that order holds it. A refused registration is not an error: the
+ * load goes on, and the holder answers for that key and version.
+ */
+struct RefusedRegistration {
+    std::string    key;
+    block::Version version = block::kDefaultVersion;
+    std::string    file;   ///< the file that offered the refused registration
+    std::string    holder; ///< the file of the registration that holds the key at that version, empty where the linker names none
+};
 
 namespace detail {
 
@@ -119,12 +139,17 @@ struct YamlDefinitionsLoader {
     struct Definition {
         gr::property_map   definition;
         gr_plugin_metadata metadata;
+        std::string        uri{}; ///< the file the definition was read from
     };
 
     /// the data cache directory in use, as dataCacheDirectory() chooses it; empty when caching is off
     static std::string assetsCacheDir() { return dataCacheDirectory().path; }
 
     std::unordered_map<std::string, Definition> _definitionForBlockName;
+
+    /// every definition read, as its block type and its file, in the order they were read; a block type repeats where
+    /// a later definition names it again
+    std::vector<std::pair<std::string, std::string>> _offeredDefinitions;
 
     /// assets an index named that did not register; each was reported as it was skipped
     std::size_t _nSkippedAssets = 0UZ;
@@ -254,11 +279,15 @@ struct YamlDefinitionsLoader {
                     continue;
                 }
 
+                // the first definition of a block type holds it, and a later one is only listed as offered
+                _offeredDefinitions.emplace_back(metadata.block_type, blockUri);
                 auto blockType = metadata.block_type;
-                _definitionForBlockName.insert_or_assign(std::move(blockType), Definition{std::move(*blockMap), std::move(metadata)});
+                _definitionForBlockName.try_emplace(std::move(blockType), Definition{std::move(*blockMap), std::move(metadata), blockUri});
             }
         }
     }
+
+    [[nodiscard]] const std::vector<std::pair<std::string, std::string>>& offeredDefinitions() const noexcept { return _offeredDefinitions; }
 
     std::optional<Definition> definitionForBlockName(std::string_view name) const { //
         return detail::optionalMapAt<std::optional<Definition>>(_definitionForBlockName, name, std::nullopt);
@@ -303,6 +332,8 @@ namespace detail {
 [[nodiscard]] void*       findSharedLibrarySymbol(void* handle, const char* name) noexcept;
 void                      closeSharedLibrary(void* handle) noexcept;
 [[nodiscard]] std::string lastSharedLibraryError();
+/// the file the dynamic linker holds `address` in, empty when it names none
+[[nodiscard]] std::string fileHoldingCode(const void* address);
 #else
 [[nodiscard]] inline void* openSharedLibrary(const char* path) noexcept {
 #ifdef __APPLE__
@@ -316,6 +347,13 @@ inline void                      closeSharedLibrary(void* handle) noexcept { ::d
 [[nodiscard]] inline std::string lastSharedLibraryError() {
     const char* reason = ::dlerror();
     return reason == nullptr ? std::string{} : std::string(reason);
+}
+[[nodiscard]] inline std::string fileHoldingCode(const void* address) {
+    Dl_info info{};
+    if (address == nullptr || dladdr(address, &info) == 0 || info.dli_fname == nullptr) {
+        return {};
+    }
+    return std::string(info.dli_fname);
 }
 #endif
 } // namespace detail
@@ -331,6 +369,19 @@ inline constexpr std::array<std::string_view, 2> kLibraryExtensions{".so", ".dyl
 #else
 inline constexpr std::array<std::string_view, 1> kLibraryExtensions{".so"};
 #endif
+
+namespace detail {
+
+/// the versions `plugin` offers under `name`, and `block::kDefaultVersion` for a plugin that states none
+[[nodiscard]] inline std::vector<block::Version> offeredVersions(const gr_plugin_base& plugin, std::string_view name) {
+    std::vector<block::Version> versions = plugin.blockVersions(name);
+    if (versions.empty()) {
+        versions.push_back(block::kDefaultVersion);
+    }
+    return versions;
+}
+
+} // namespace detail
 
 class PluginHandler {
 private:
@@ -489,28 +540,134 @@ public:
      * whose load registered such a block or scheduler is refused the same way.
      */
     struct BlockLibrary {
-        std::string file;
-        std::size_t nBlockRegistrations     = 0UZ;
-        std::size_t nSchedulerRegistrations = 0UZ;
+        std::string              file;
+        std::size_t              nBlockRegistrations     = 0UZ;
+        std::size_t              nSchedulerRegistrations = 0UZ;
+        std::vector<std::string> blockTypes{}; ///< the keys it added to the block registries, sorted
+    };
+
+    /// A shared object that loaded as a plugin.
+    struct PluginFile {
+        std::string              file;
+        std::vector<std::string> blockTypes{}; ///< the keys no registry and no earlier plugin held when it loaded, sorted
     };
 
 private:
     detail::YamlDefinitionsLoader                _yamlRegistry;
     std::vector<PluginHandler>                   _pluginHandlers;
+    std::vector<PluginFile>                      _pluginFiles; // one entry for each entry of _pluginHandlers
     std::vector<BlockLibrary>                    _blockLibraries;
     std::vector<std::string>                     _skippedFiles;
     std::vector<std::string>                     _ordinaryLibraries;
     std::unordered_map<std::string, std::string> _failedPlugins;
     std::unordered_set<std::string>              _loadedPluginFiles;
 
-    std::unordered_map<std::string, gr_plugin_base*> _pluginForBlockName;
-    std::unordered_map<std::string, gr_plugin_base*> _pluginForSchedulerName;
+    /// per key and version, the first plugin that offered it
+    std::map<std::string, std::map<block::Version, gr_plugin_base*>, std::less<>> _pluginForBlockName;
+    std::unordered_map<std::string, gr_plugin_base*>                              _pluginForSchedulerName;
+
+    /// the refusals the registries recorded while a file loaded, each with that file
+    std::vector<RefusedRegistration> _registryRefusals;
 
     BlockRegistry*     _registry;
     SchedulerRegistry* _schedulerRegistry;
 
-    gr_plugin_base* pluginForBlockName(std::string_view name) const { //
-        return detail::optionalMapAt<gr_plugin_base*>(_pluginForBlockName, name, nullptr);
+    /// the plugin that holds `name` at `version` among the plugins, null when none does
+    gr_plugin_base* pluginFor(std::string_view name, block::Version version) const {
+        const auto versions = _pluginForBlockName.find(name);
+        if (versions == _pluginForBlockName.cend()) {
+            return nullptr;
+        }
+        const auto held = versions->second.find(version);
+        return held == versions->second.cend() ? nullptr : held->second;
+    }
+
+    /// the newest version of `name` the registry or a plugin holds
+    [[nodiscard]] std::optional<block::Version> newestVersion(std::string_view name) const {
+        std::optional<block::Version> newest = _registry->newestVersion(name);
+        if (const auto versions = _pluginForBlockName.find(name); versions != _pluginForBlockName.cend() && !versions->second.empty()) {
+            const block::Version pluginNewest = std::prev(versions->second.cend())->first;
+            newest                            = newest.has_value() ? std::max(*newest, pluginNewest) : pluginNewest;
+        }
+        return newest;
+    }
+
+    /// the file `plugin` was loaded from
+    [[nodiscard]] std::string fileOf(const gr_plugin_base* plugin) const {
+        for (std::size_t i = 0UZ; i < _pluginHandlers.size(); ++i) {
+            if (_pluginHandlers[i].operator->() == plugin) {
+                return _pluginFiles[i].file;
+            }
+        }
+        return {};
+    }
+
+    /// the file that holds the code at `address`: the path this loader opened it under, or the linker's name for a file
+    /// this loader did not load. On Windows the two differ in spelling (separators, the drive letter's case).
+    [[nodiscard]] std::string fileHolding(const void* address) const {
+        std::string named = detail::fileHoldingCode(address);
+        if (named.empty()) {
+            return named;
+        }
+        std::vector<std::string_view> loadedFiles;
+        for (const BlockLibrary& library : _blockLibraries) {
+            loadedFiles.push_back(library.file);
+        }
+        for (const PluginFile& plugin : _pluginFiles) {
+            loadedFiles.push_back(plugin.file);
+        }
+        if (std::ranges::contains(loadedFiles, named)) {
+            return named;
+        }
+        const auto sameFile = [&named](std::string_view file) {
+            std::error_code ec;
+            return std::filesystem::equivalent(std::filesystem::path(file), std::filesystem::path(named), ec) && !ec;
+        };
+        const auto loaded = std::ranges::find_if(loadedFiles, sameFile);
+        return loaded == loadedFiles.end() ? named : std::string(*loaded);
+    }
+
+    /// the file of the registration that holds `name` at `version` in the search order, empty when none holds it or the
+    /// linker names no file
+    [[nodiscard]] std::string holderFile(std::string_view name, block::Version version) const {
+        if (const BlockRegistry::Factory factory = _registry->factoryFor(name, version); factory != nullptr) {
+            return fileHolding(std::bit_cast<const void*>(factory));
+        }
+        if (const gr_plugin_base* plugin = pluginFor(name, version); plugin != nullptr) {
+            return fileOf(plugin);
+        }
+        if (const auto definition = _yamlRegistry._definitionForBlockName.find(std::string(name)); version == block::kDefaultVersion && definition != _yamlRegistry._definitionForBlockName.cend()) {
+            return definition->second.uri;
+        }
+        return {};
+    }
+
+    /// how many refusals each registry a load can reach holds: this loader's block and scheduler registries, then the
+    /// process-wide pair where they differ from them
+    [[nodiscard]] std::array<std::size_t, 4UZ> refusalMarks() const {
+        const BlockRegistry&     globalBlocks     = gr::globalBlockRegistry();
+        const SchedulerRegistry& globalSchedulers = gr::globalSchedulerRegistry();
+        return {_registry->refused().size(), _schedulerRegistry->refused().size(), &globalBlocks != _registry ? globalBlocks.refused().size() : 0UZ, &globalSchedulers != _schedulerRegistry ? globalSchedulers.refused().size() : 0UZ};
+    }
+
+    /// records as `file`'s each refusal the registries made after `marks`, and returns how many there were
+    std::size_t recordRefusals(const std::array<std::size_t, 4UZ>& marks, const std::string& file) {
+        const std::size_t before = _registryRefusals.size();
+        const auto        record = [this, &file](const auto& registry, std::size_t from) {
+            const auto& refused = registry.refused();
+            for (std::size_t i = from; i < refused.size(); ++i) {
+                _registryRefusals.push_back({.key = refused[i].key, .version = refused[i].version, .file = file, .holder = fileHolding(std::bit_cast<const void*>(refused[i].holder))});
+            }
+        };
+        record(*_registry, marks[0UZ]);
+        record(*_schedulerRegistry, marks[1UZ]);
+        if (const BlockRegistry& global = gr::globalBlockRegistry(); &global != _registry) {
+            record(global, marks[2UZ]);
+        }
+        if (const SchedulerRegistry& global = gr::globalSchedulerRegistry(); &global != _schedulerRegistry) {
+            record(global, marks[3UZ]);
+        }
+        return _registryRefusals.size() - before;
     }
 
     gr_plugin_base* pluginForSchedulerName(std::string_view name) const { //
@@ -520,10 +677,11 @@ private:
     /**
      * @brief Sets the entries of the registries a load can reach aside while one file loads, and puts them back after.
      *
-     * The registries then hold exactly what the file registered, a replaced key included, whichever copy of the
-     * registry code inserted it. `restore(false)` drops those entries, and a file the loader refuses offers none of
-     * them. The device listings stay in place, because an earlier listing holds its family word against the file's.
-     * `restore(false)` drops the listings the file added.
+     * The registries then hold exactly what the file registered, whichever copy of the registry code inserted it.
+     * `restore(true)` files each of those entries after the earlier ones, so an earlier registration of a key at a
+     * version holds it and the file's is refused. `restore(false)` drops those entries, and a file the loader refuses
+     * offers none of them. The device listings stay in place, because an earlier listing holds its family word against
+     * the file's. `restore(false)` drops the listings the file added.
      */
     class SetAsideRegistrations {
         std::vector<std::pair<BlockRegistry*, BlockRegistry::Entries>>         _blocks;
@@ -618,6 +776,17 @@ private:
         return {blockGeneration, schedulerGeneration};
     }
 
+    /// the keys of the block registries a load can reach, sorted and without repeats
+    [[nodiscard]] std::vector<std::string> registryKeys() const {
+        std::vector<std::string> keys = _registry->keys();
+        if (BlockRegistry& global = gr::globalBlockRegistry(); &global != _registry) {
+            std::ranges::copy(global.keys(), std::back_inserter(keys));
+        }
+        std::ranges::sort(keys);
+        keys.erase(std::ranges::unique(keys).begin(), keys.end());
+        return keys;
+    }
+
 public:
     PluginLoader(BlockRegistry& registry, SchedulerRegistry& scheduler_registry, std::span<const std::string> paths) : _yamlRegistry(paths), _registry(&registry), _schedulerRegistry(&scheduler_registry) {
         for (const auto& pathStr : paths) {
@@ -644,7 +813,9 @@ public:
                 _loadedPluginFiles.insert(fileString);
 
                 const auto [blockGenerationBefore, schedulerGenerationBefore] = registryGenerations();
-                SetAsideRegistrations registrations(reachableRegistries(_registry, gr::globalBlockRegistry()), reachableRegistries(_schedulerRegistry, gr::globalSchedulerRegistry()), gr::globalDeviceListingRegistry());
+                const std::vector<std::string>     keysBefore                 = registryKeys();
+                const std::array<std::size_t, 4UZ> refusalsBefore             = refusalMarks();
+                SetAsideRegistrations              registrations(reachableRegistries(_registry, gr::globalBlockRegistry()), reachableRegistries(_schedulerRegistry, gr::globalSchedulerRegistry()), gr::globalDeviceListingRegistry());
 
                 if (PluginHandler handler(fileString); handler) {
                     if (std::optional<std::string> mismatch = registrations.abiMismatch(); mismatch.has_value()) {
@@ -657,16 +828,29 @@ public:
                     }
                     handler.keepMapped();
 
-                    for (std::string_view blockName : handler->availableBlocks()) {
-                        _pluginForBlockName.emplace(std::string(blockName), handler.operator->());
+                    // each version of a key goes to the first plugin that offers it; the registry precedes every plugin
+                    // at lookup and in refusedRegistrations()
+                    PluginFile loaded{.file = fileString};
+                    for (const std::string& blockName : handler->availableBlocks()) {
+                        auto [versions, isNewKey] = _pluginForBlockName.try_emplace(blockName);
+                        if (isNewKey && !std::ranges::binary_search(keysBefore, blockName)) {
+                            loaded.blockTypes.push_back(blockName);
+                        }
+                        for (const block::Version version : detail::offeredVersions(*handler.operator->(), blockName)) {
+                            std::ignore = detail::claimVersion(versions->second, version, handler.operator->(), std::equal_to<>{});
+                        }
                     }
+
+                    std::ranges::sort(loaded.blockTypes);
 
                     for (std::string_view schedulerName : handler->availableSchedulers()) {
                         _pluginForSchedulerName.emplace(std::string(schedulerName), handler.operator->());
                     }
 
                     registrations.restore(true);
+                    std::ignore = recordRefusals(refusalsBefore, fileString);
                     _pluginHandlers.push_back(std::move(handler));
+                    _pluginFiles.push_back(std::move(loaded));
 
                 } else {
                     const auto [blockGenerationAfter, schedulerGenerationAfter] = registryGenerations();
@@ -681,9 +865,16 @@ public:
                             handler.refuse(std::move(*mismatch), std::move(warning));
                             _failedPlugins[fileString] = handler.status();
                         } else {
+                            // the library's entries join the earlier ones, which hold each key at the versions they
+                            // registered, and it counts what it added; a library whose every registration was refused
+                            // is kept as well
                             registrations.restore(true);
                             handler.keepMapped();
-                            _blockLibraries.push_back({.file = fileString, .nBlockRegistrations = blockRegistrations, .nSchedulerRegistrations = schedulerRegistrations});
+                            std::ignore                                               = recordRefusals(refusalsBefore, fileString);
+                            const auto [blockGenerationKept, schedulerGenerationKept] = registryGenerations();
+                            std::vector<std::string> added;
+                            std::ranges::set_difference(registryKeys(), keysBefore, std::back_inserter(added));
+                            _blockLibraries.push_back({.file = fileString, .nBlockRegistrations = blockGenerationKept - blockGenerationAfter, .nSchedulerRegistrations = schedulerGenerationKept - schedulerGenerationAfter, .blockTypes = std::move(added)});
                         }
                     } else if (handler.isLoaded() && !handler.hasPluginEntryPoint()) {
                         handler.keepMapped();
@@ -703,6 +894,9 @@ public:
     const auto& plugins() const { return _pluginHandlers; }
 
     /// the shared objects that registered blocks or schedulers, or offered a device listing, without being plugins
+    /// the file each plugin was loaded from, and the block types it made available, in load order
+    const std::vector<PluginFile>& pluginFiles() const { return _pluginFiles; }
+
     const std::vector<BlockLibrary>& blockLibraries() const { return _blockLibraries; }
 
     /// directory entries whose name reads as a shared object but which the scan did not open, so that a directory of them is not indistinguishable from an empty one
@@ -712,6 +906,34 @@ public:
     const std::vector<std::string>& ordinaryLibraries() const { return _ordinaryLibraries; }
 
     const auto& failedPlugins() const { return _failedPlugins; }
+
+    /**
+     * @brief Every registration a loaded file offered that an earlier registration in the search order holds.
+     *
+     * The block libraries' refusals come first, in the order the libraries loaded, then the plugins' in the order they
+     * loaded, then the YAML definitions' in the order they were read. Each names the file that holds the key at that
+     * version as the search finds it now, so a block library that loaded after a plugin holds what that plugin offered
+     * at the same key and version. A different version of the same key is held by whichever file offered it first.
+     */
+    [[nodiscard]] std::vector<RefusedRegistration> refusedRegistrations() const {
+        std::vector<RefusedRegistration> refused = _registryRefusals;
+        for (std::size_t i = 0UZ; i < _pluginHandlers.size(); ++i) {
+            const std::string& file = _pluginFiles[i].file;
+            for (const std::string& name : _pluginHandlers[i]->availableBlocks()) {
+                for (const block::Version version : detail::offeredVersions(*_pluginHandlers[i].operator->(), name)) {
+                    if (std::string holder = holderFile(name, version); holder != file) {
+                        refused.push_back({.key = name, .version = version, .file = file, .holder = std::move(holder)});
+                    }
+                }
+            }
+        }
+        for (const auto& [name, file] : _yamlRegistry.offeredDefinitions()) {
+            if (std::string holder = holderFile(name, block::kDefaultVersion); holder != file) {
+                refused.push_back({.key = name, .version = block::kDefaultVersion, .file = file, .holder = std::move(holder)});
+            }
+        }
+        return refused;
+    }
 
     std::vector<std::string> availableBlocks() const {
         auto                     keysView = _pluginForBlockName | std::views::keys;
@@ -730,15 +952,18 @@ public:
     /// Instantiates `name` and keeps the reason a YAML definition refuses. The block is null when no
     /// block, plugin or definition is registered under `name`. An error carries the reason the
     /// definition gave. A block constructor's exception propagates, and a setting refused inside a definition throws
-    /// `settings::RefusedSettings`.
+    /// `settings::RefusedSettings`. The newest version the registry or a plugin holds is built, by the registry
+    /// where it holds that version.
     std::expected<std::shared_ptr<gr::BlockModel>, gr::Error> instantiateOrError(std::string_view name, const property_map& params = property_map{}) {
-        // Try to create a node from the global registry
-        if (auto result = _registry->create(name, params)) {
-            return std::shared_ptr<gr::BlockModel>(std::move(result));
-        }
-
-        if (auto* plugin = pluginForBlockName(name); plugin != nullptr) {
-            return std::shared_ptr<gr::BlockModel>(plugin->createBlock(name, params));
+        if (const std::optional<block::Version> newest = newestVersion(name); newest.has_value()) {
+            if (_registry->factoryFor(name, *newest) != nullptr) {
+                if (auto result = _registry->create(name, params)) {
+                    return std::shared_ptr<gr::BlockModel>(std::move(result));
+                }
+            } else if (auto* plugin = pluginFor(name, *newest); plugin != nullptr) {
+                // createBlock() builds the plugin's own newest version, which is `newest`
+                return std::shared_ptr<gr::BlockModel>(plugin->createBlock(name, params));
+            }
         }
 
         if (const auto def = _yamlRegistry.definitionForBlockName(name)) {
@@ -762,24 +987,24 @@ public:
         return *result;
     }
 
-    /// every version of `name` a create can reach: the registry's, else those the plugin owning the name holds
+    /// every version of `name` a create can reach, oldest first: the registry's and the plugins' together
     [[nodiscard]] std::vector<block::Version> blockVersions(std::string_view name) const {
-        if (std::vector<block::Version> known = _registry->versions(name); !known.empty()) {
-            return known;
+        std::vector<block::Version> known = _registry->versions(name);
+        if (const auto versions = _pluginForBlockName.find(name); versions != _pluginForBlockName.cend()) {
+            std::ranges::copy(versions->second | std::views::keys, std::back_inserter(known));
         }
-        if (const gr_plugin_base* plugin = pluginForBlockName(name); plugin != nullptr) {
-            return plugin->blockVersions(name);
-        }
-        return {};
+        std::ranges::sort(known);
+        known.erase(std::ranges::unique(known).begin(), known.end());
+        return known;
     }
 
-    /// the one version named, from the registry or from the plugin owning the name; the instance records the pin
+    /// the one version named, from the registry or from the plugin holding that version; the instance records the pin
     std::shared_ptr<gr::BlockModel> instantiatePinned(std::string_view name, block::Version version, const property_map& params = property_map{}) {
         if (auto result = _registry->create(name, version, params)) {
             return result;
         }
 
-        if (auto* plugin = pluginForBlockName(name); plugin != nullptr) {
+        if (auto* plugin = pluginFor(name, version); plugin != nullptr) {
             return plugin->createPinnedBlock(name, version, params);
         }
 
@@ -819,7 +1044,7 @@ public:
         return result;
     }
 
-    bool isBlockAvailable(std::string_view block) const { return _registry->contains(block) || pluginForBlockName(block) != nullptr; }
+    bool isBlockAvailable(std::string_view block) const { return _registry->contains(block) || _pluginForBlockName.contains(block); }
 
     bool isSchedulerAvailable(std::string_view scheduler) const { return _schedulerRegistry->contains(scheduler) || pluginForSchedulerName(scheduler) != nullptr; }
 
@@ -919,6 +1144,24 @@ public:
 
     /// empty: this loader loads no plugin
     const std::unordered_map<std::string, std::string>& failedPlugins() const { return _failedPlugins; }
+
+    /// the block definitions refused because the program's own code or an earlier definition holds their block type;
+    /// a holder in the program's code is unnamed, since this loader opens no shared object to name it
+    [[nodiscard]] std::vector<RefusedRegistration> refusedRegistrations() const {
+        std::vector<RefusedRegistration> refused;
+        for (const auto& [name, file] : _yamlRegistry.offeredDefinitions()) {
+            std::string holder;
+            if (_registry->factoryFor(name, block::kDefaultVersion) == nullptr) {
+                if (const auto definition = _yamlRegistry._definitionForBlockName.find(name); definition != _yamlRegistry._definitionForBlockName.cend()) {
+                    holder = definition->second.uri;
+                }
+            }
+            if (holder != file) {
+                refused.push_back({.key = name, .version = block::kDefaultVersion, .file = file, .holder = std::move(holder)});
+            }
+        }
+        return refused;
+    }
 
     /// see the non-WASM PluginLoader::listDevices
     [[nodiscard]] DeviceList listDevices(Opening opening = Opening::Avoided) const { return detail::listDevices(gr::globalDeviceListingRegistry().listings(), opening); }

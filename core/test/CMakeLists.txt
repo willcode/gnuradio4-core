@@ -363,6 +363,17 @@ if(GR_ENABLE_BLOCK_REGISTRY AND INTERNAL_ENABLE_BLOCK_PLUGINS)
     good_conversion_plugin
     bad_plugin)
 
+  add_ut_test(qa_PluginPrecedence)
+  add_dependencies(
+    qa_PluginPrecedence
+    precedence_plugin_first
+    precedence_plugin_second
+    precedence_plugin_newer
+    precedence_library_first
+    precedence_library_second
+    precedence_library_scheduler)
+  set_tests_properties(qa_PluginPrecedence PROPERTIES TIMEOUT 60)
+
   add_app_test(qa_PluginAbiVersion)
   add_dependencies(
     qa_PluginAbiVersion
