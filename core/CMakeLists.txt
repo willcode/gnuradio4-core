@@ -126,6 +126,8 @@ else()
     PATTERN "Runtime.hpp"
     EXCLUDE
     PATTERN "SchedulerRegistration.hpp"
+    EXCLUDE
+    PATTERN "RuntimeTest.hpp"
     EXCLUDE)
 endif()
 

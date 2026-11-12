@@ -46,6 +46,7 @@ set(_CORE_TESTS
     qa_Profiler
     qa_SchedulerDrain
     qa_SchedulerExchange
+    qa_RuntimeTest
     qa_SchedulerRegistration
     qa_SchedulerLifecycle
     qa_SchedulerStartStop
@@ -102,6 +103,7 @@ if(NOT GR_ENABLE_BLOCK_REGISTRY)
     _CORE_TESTS
     qa_BlockRegistration
     qa_ErasedRuntime
+    qa_RuntimeTest
     qa_SchedulerRegistration
     qa_SettingsMessages)
 endif()
