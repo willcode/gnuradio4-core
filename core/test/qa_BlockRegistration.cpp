@@ -1,12 +1,21 @@
 #include <boost/ut.hpp>
 
 #include <gnuradio-4.0/Block.hpp>
+#include <gnuradio-4.0/BlockAttributes.hpp>
 #include <gnuradio-4.0/BlockRegistry.hpp>
+#include <gnuradio-4.0/PluginLoader.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 /**
@@ -54,9 +63,14 @@ struct Filter : gr::Block<Filter> {
     [[nodiscard]] constexpr float processOne(float value) const noexcept { return value; }
 };
 
+namespace labels = gr::block::labels;
+
+/// the family word every radio of this suite declares, and a word of the suite's own in a class core defines
+inline constexpr gr::block::Label kQaFamily = labels::family("qa", "Radios of the registration suite.");
+inline constexpr gr::block::Label kQaGpib{gr::block::LabelClass::Holds, "gpib", "Opens an instrument bus of the suite."};
+
 struct FilterV1 : gr::Block<FilterV1> {
-    static constexpr gr::block::Status  status{.deprecated = true, .experimental = true};
-    static constexpr gr::block::Version version = 1U;
+    static constexpr auto attributes = gr::block::describe(1U, labels::status::deprecated, labels::status::experimental);
 
     gr::PortIn<float>  in;
     gr::PortOut<float> out;
@@ -69,7 +83,7 @@ struct FilterV1 : gr::Block<FilterV1> {
 };
 
 struct FilterV2 : gr::Block<FilterV2> {
-    static constexpr gr::block::Version version = 2U;
+    static constexpr auto attributes = gr::block::describe(2U);
 
     gr::PortIn<float>  in;
     gr::PortOut<float> out;
@@ -81,15 +95,180 @@ struct FilterV2 : gr::Block<FilterV2> {
     [[nodiscard]] constexpr float processOne(float value) const noexcept { return value; }
 };
 
+/// a radio source and sink, each declaring the role its stream ports also read
+struct RadioSource : gr::Block<RadioSource> {
+    static constexpr auto attributes = gr::block::describe(1U, kQaFamily, labels::role::source, labels::holds::device, labels::ingests::rf);
+
+    gr::PortOut<float> out;
+
+    GR_MAKE_REFLECTABLE(RadioSource, out);
+
+    explicit RadioSource(gr::property_map init = {}) : gr::Block<RadioSource>(std::move(init)) {}
+
+    [[nodiscard]] constexpr float processOne() const noexcept { return 0.0f; }
+};
+
+struct RadioSink : gr::Block<RadioSink> {
+    static constexpr auto attributes = gr::block::describe(1U, kQaFamily, labels::role::sink, labels::holds::device, labels::emits::rf);
+
+    gr::PortIn<float> in;
+
+    GR_MAKE_REFLECTABLE(RadioSink, in);
+
+    explicit RadioSink(gr::property_map init = {}) : gr::Block<RadioSink>(std::move(init)) {}
+
+    void processOne(float) const noexcept {}
+};
+
+/// a processing block on the radio's FPGA: it holds the device and has stream inputs and outputs, and declares no
+/// role; the labels are given out of class order
+struct FpgaTransform : gr::Block<FpgaTransform> {
+    static constexpr auto attributes = gr::block::describe(2U, labels::status::experimental, labels::compute::fpga, labels::holds::device, kQaFamily);
+
+    gr::PortIn<float>  in;
+    gr::PortOut<float> out;
+
+    GR_MAKE_REFLECTABLE(FpgaTransform, in, out);
+
+    explicit FpgaTransform(gr::property_map init = {}) : gr::Block<FpgaTransform>(std::move(init)) {}
+
+    [[nodiscard]] constexpr float processOne(float value) const noexcept { return value; }
+};
+
+/// a device source with a message input of its own; only its type is read
+struct RadioControlledSource : gr::Block<RadioControlledSource> {
+    static constexpr auto attributes = gr::block::describe(1U, kQaFamily, labels::holds::device);
+
+    gr::MsgPortIn      control;
+    gr::PortOut<float> out;
+
+    GR_MAKE_REFLECTABLE(RadioControlledSource, control, out);
+
+    [[nodiscard]] constexpr float processOne() const noexcept { return 0.0f; }
+};
+
+/// a device sink whose inputs are one dynamic collection; only its type is read
+struct RadioCombiningSink : gr::Block<RadioCombiningSink> {
+    static constexpr auto attributes = gr::block::describe(1U, kQaFamily, labels::holds::device);
+
+    std::vector<gr::PortIn<float>> inputs;
+
+    GR_MAKE_REFLECTABLE(RadioCombiningSink, inputs);
+
+    template<gr::InputSpanLike TInSpan>
+    gr::work::Status processBulk(std::span<TInSpan>&) const noexcept {
+        return gr::work::Status::OK;
+    }
+};
+
+/// a rotator controller: a declared transceiver with no stream port, acting through messages alone; only its type is
+/// read
+struct RotatorController : gr::Block<RotatorController> {
+    static constexpr auto attributes = gr::block::describe(1U, labels::role::transceiver, labels::plane::control, labels::holds::device, labels::emits::motion, labels::ingests::motion);
+
+    gr::MsgPortIn command;
+
+    GR_MAKE_REFLECTABLE(RotatorController, command);
+
+    [[nodiscard]] constexpr gr::work::Status processBulk() const noexcept { return gr::work::Status::OK; }
+};
+
+/// a control-plane block that declares no role, and a notation block, neither with a stream port
+struct ControlOnly : gr::Block<ControlOnly> {
+    static constexpr auto attributes = gr::block::describe(1U, labels::plane::control, kQaGpib);
+
+    gr::MsgPortIn command;
+
+    GR_MAKE_REFLECTABLE(ControlOnly, command);
+
+    [[nodiscard]] constexpr gr::work::Status processBulk() const noexcept { return gr::work::Status::OK; }
+};
+
+struct Antenna : gr::Block<Antenna> {
+    static constexpr auto attributes = gr::block::describe(1U, labels::plane::notation);
+
+    struct Settings {
+        std::string feeds;
+
+        GR_MAKE_REFLECTABLE(Settings, feeds);
+    } settings;
+
+    GR_MAKE_REFLECTABLE(Antenna, settings);
+
+    [[nodiscard]] constexpr gr::work::Status processBulk() const noexcept { return gr::work::Status::DONE; }
+};
+
+/// a declared source whose stream ports read sink; the framework carries both and refuses neither
+struct ContradictedSource : gr::Block<ContradictedSource> {
+    static constexpr auto attributes = gr::block::describe(1U, labels::role::source);
+
+    gr::PortIn<float> in;
+
+    GR_MAKE_REFLECTABLE(ContradictedSource, in);
+
+    void processOne(float) const noexcept {}
+};
+
+/// whether `describe()` accepts the labels, as a constraint that is false where the call does not compile
+template<const gr::block::Label&... kLabels>
+concept Describable = requires { typename std::integral_constant<std::size_t, gr::block::describe(1U, kLabels...).count>; };
+
+inline constexpr gr::block::Label kOtherFamily = labels::family("other", "Radios of another library.");
+inline constexpr gr::block::Label kUpperCaseWord{gr::block::LabelClass::Holds, "GPIB", "An instrument bus."};
+
 template<typename TBlock>
 std::unique_ptr<gr::BlockModel> makeBlock(gr::property_map params) {
     return std::make_unique<gr::BlockWrapper<TBlock>>(std::move(params));
 }
 
-/// registers `TBlock` under `key`, keeping the version and status the type declares
+/// registers `TBlock` under `key`, keeping the version and the attributes the type declares
 template<typename TBlock>
 bool insertAs(gr::BlockRegistry& registry, std::string_view key) {
-    return registry.insert(key, "", &makeBlock<TBlock>, gr::block::versionOf<TBlock>(), gr::block::statusOf<TBlock>());
+    const gr::BlockRegistration declared = gr::makeBlockRegistration<TBlock>(&makeBlock<TBlock>);
+    return registry.insert(key, "", declared.factory, declared.attributes, declared.labels);
+}
+
+/// the map `makeBlockRegistration()` fills for `TBlock`
+template<typename TBlock>
+gr::property_map registeredMap() {
+    return gr::makeBlockRegistration<TBlock>(&makeBlock<TBlock>).attributes;
+}
+
+/// whether an instance's meta_information carries exactly `expected` under the Attributes key
+bool carriesEntry(const gr::BlockModel& block, const gr::property_map& expected) {
+    const gr::property_map& meta  = block.metaInformation();
+    const auto              entry = meta.find(gr::block::kAttributesMetaKey);
+    return entry != meta.cend() && entry->second == gr::pmt::Value(expected);
+}
+
+/// the meta_information a block's serialized form carries, empty when it carries none
+gr::property_map savedMeta(const std::shared_ptr<gr::BlockModel>& block) {
+    gr::BlockRegistry      registry;
+    gr::SchedulerRegistry  schedulerRegistry;
+    gr::PluginLoader       loader(registry, schedulerRegistry, std::span<const std::string>{});
+    const gr::property_map serialized = gr::serializeBlock(loader, block, gr::BlockSerializationFlags::All & ~gr::BlockSerializationFlags::Ports);
+    const auto             entry      = serialized.find(gr::serialization_fields::BLOCK_META_INFORMATION);
+    const auto*            meta       = entry == serialized.cend() ? nullptr : entry->second.get_if<gr::property_map>();
+    return meta == nullptr ? gr::property_map{} : *meta;
+}
+
+std::string_view wordAt(const gr::property_map& map, std::string_view key) {
+    const auto entry = map.find(key);
+    return entry == map.cend() ? std::string_view{} : entry->second.value_or(std::string_view{});
+}
+
+std::vector<std::string> wordsAt(const gr::property_map& map, std::string_view key) {
+    std::vector<std::string> words;
+    const auto               entry = map.find(key);
+    if (entry == map.cend()) {
+        return words;
+    }
+    if (const auto* list = entry->second.get_if<gr::Tensor<gr::pmt::Value>>(); list != nullptr) {
+        for (const gr::pmt::Value& word : *list) {
+            words.emplace_back(word.value_or(std::string_view{}));
+        }
+    }
+    return words;
 }
 
 std::string joined(const std::vector<std::string>& keys) {
@@ -125,6 +304,7 @@ void expectRegistrationParity(std::string_view what) {
         }
         expect(eq(std::string(fromTyped->typeName()), std::string(fromFactory->typeName()))) << key;
         expect(eq(typedRegistry.typeName(fromTyped), factoryRegistry.typeName(fromFactory))) << key << "alias";
+        expect(typedRegistry.attributes(key) == factoryRegistry.attributes(key)) << key << "attributes";
     }
 }
 
@@ -207,37 +387,257 @@ const boost::ut::suite<"block registration"> blockRegistrationTests = [] {
     };
 };
 
-const boost::ut::suite<"block status and version"> blockStatusTests = [] {
+const boost::ut::suite<"block attributes"> blockAttributesTests = [] {
     using namespace boost::ut;
-    using gr::block::Status;
+    using namespace std::string_literals;
+    using namespace std::string_view_literals;
+    using gr::block::AttributesRead;
+    using gr::block::Label;
+    using gr::block::LabelClass;
+    using gr::block::LabelRead;
     using gr::block::Version;
+    using qa_registration::carriesEntry;
+    using qa_registration::registeredMap;
+    using qa_registration::wordAt;
+    using qa_registration::wordsAt;
+    namespace labels = gr::block::labels;
 
-    "a block that declares neither is version 1 with no flag set"_test = [] {
-        expect(eq(gr::block::versionOf<qa_registration::Filter>(), gr::block::kDefaultVersion));
-        expect(gr::block::statusOf<qa_registration::Filter>() == Status{});
+    "a block that declares nothing reads version 1 and no label, and carries no Attributes key"_test = [] {
+        static_assert(!gr::block::HasDeclaredAttributes<qa_registration::Filter>);
+        expect(gr::block::attributesOf<qa_registration::Filter>().labels.empty());
+        expect(eq(gr::block::attributesOf<qa_registration::Filter>().version, gr::block::kDefaultVersion));
+        expect(gr::block::roleOf<qa_registration::Filter>() == std::optional<Label>{labels::role::processor}) << "the role its ports read";
 
-        const gr::BlockWrapper<qa_registration::Filter> wrapper;
-        expect(eq(wrapper.version(), gr::block::kDefaultVersion));
-        expect(wrapper.status() == Status{});
-        expect(!wrapper.metaInformation().contains(std::pmr::string(gr::block::kVersionMetaKey))) << "nothing to report, nothing reported";
-        expect(!wrapper.metaInformation().contains(std::pmr::string(gr::block::kStatusMetaKey)));
+        const auto undeclared = std::make_shared<gr::BlockWrapper<qa_registration::Filter>>();
+        expect(eq(undeclared->version(), gr::block::kDefaultVersion));
+        expect(undeclared->status().empty());
+        expect(gr::block::attributesOf(*undeclared) == AttributesRead{});
+        expect(!undeclared->metaInformation().contains(gr::block::kAttributesMetaKey));
+
+        // FilterV2 differs from Filter only in its declaration
+        const auto       declared                  = std::make_shared<gr::BlockWrapper<qa_registration::FilterV2>>();
+        gr::property_map declaredWithoutAttributes = declared->metaInformation();
+        expect(eq(declaredWithoutAttributes.erase(std::pmr::string(gr::block::kAttributesMetaKey)), 1UZ));
+        expect(declaredWithoutAttributes == undeclared->metaInformation()) << "a declaration adds one key and changes no other";
+
+        gr::property_map savedDeclared = qa_registration::savedMeta(declared);
+        expect(eq(savedDeclared.erase(std::pmr::string(gr::block::kAttributesMetaKey)), 1UZ)) << "the saved form carries the declaration";
+        expect(savedDeclared == qa_registration::savedMeta(undeclared)) << "and without it the two saved forms agree";
+
+        gr::BlockRegistry           registry;
+        const gr::BlockRegistration registration = gr::makeBlockRegistration<qa_registration::Filter>(&qa_registration::makeBlock<qa_registration::Filter>);
+        expect(registration.attributes.empty());
+        expect(registration.labels.empty());
+        expect(gr::insertBlockFactory(registry, registration));
+        expect(registry.attributes(registration.name) == std::optional<gr::property_map>{gr::property_map{}}) << "registered, and declaring nothing";
     };
 
-    "the declared qualities are independent and may be set together"_test = [] {
-        constexpr Status both = gr::block::statusOf<qa_registration::FilterV1>();
-        expect(both.deprecated);
-        expect(both.experimental);
-        expect(both.any());
+    "a declared block reads its labels in class order on the type, the instance and the registry"_test = [] {
+        static_assert(gr::block::HasDeclaredAttributes<qa_registration::FpgaTransform>);
+        constexpr gr::block::Attributes declared = gr::block::attributesOf<qa_registration::FpgaTransform>();
+        expect(eq(declared.version, Version{2U}));
+        expect(std::ranges::equal(declared.labels, std::array{qa_registration::kQaFamily, labels::holds::device, labels::compute::fpga, labels::status::experimental})) << "class order, whatever order describe() was given";
 
-        const gr::BlockWrapper<qa_registration::FilterV1> wrapper;
-        const gr::property_map&                           meta = wrapper.metaInformation();
-        expect(eq(meta.at(std::pmr::string(gr::block::kVersionMetaKey)).value_or(gr::Size_t{}), gr::Size_t{1}));
-        const auto* flags = meta.at(std::pmr::string(gr::block::kStatusMetaKey)).get_if<gr::property_map>();
-        expect(flags != nullptr);
-        if (flags != nullptr) {
-            expect(flags->at("deprecated").value_or(false));
-            expect(flags->at("experimental").value_or(false));
-        }
+        const gr::BlockRegistration registration = gr::makeBlockRegistration<qa_registration::FpgaTransform>(&qa_registration::makeBlock<qa_registration::FpgaTransform>);
+        const gr::property_map&     map          = registration.attributes;
+        expect(wordsAt(map, "labels") == std::vector<std::string>{"family/qa", "holds/device", "compute/fpga", "status/experimental"});
+        expect(eq(wordAt(map, "role"), "processor"sv)) << "a block that holds a device and has stream inputs and outputs reads processor";
+        expect(eq(map.at("version").value_or(Version{}), Version{2U}));
+        expect(eq(map.size(), 3UZ)) << "version, labels and the read role";
+        expect(std::ranges::equal(registration.labels, declared.labels)) << "the registration views the declared labels";
+
+        const gr::BlockWrapper<qa_registration::FpgaTransform> block;
+        expect(carriesEntry(block, map)) << "the instance carries the map the registration carries";
+        const AttributesRead read = gr::block::attributesOf(block);
+        expect(eq(read.version, Version{2U}));
+        expect(read.has(qa_registration::kQaFamily) && read.has(labels::holds::device) && read.has(labels::compute::fpga) && read.has(labels::status::experimental));
+        expect(eq(read.role(), "processor"sv));
+        expect(eq(block.version(), Version{2U}));
+        expect(block.status() == std::vector<std::string>{"experimental"});
+
+        gr::BlockRegistry registry;
+        expect(gr::insertBlockFactory(registry, registration));
+        expect(registry.attributes(registration.name) == std::optional<gr::property_map>{map}) << "the registry keeps the same map";
+        expect(registry.versions(registration.name) == std::vector<Version>{2U}) << "and files it under the version the map states";
+    };
+
+    "a direct set() of the Attributes entry is refused, and the entry stays the type's"_test = [] {
+        const std::pmr::string                  key(gr::block::kAttributesMetaKey);
+        constexpr gr::block::Attributes         declared = gr::block::attributesOf<qa_registration::FpgaTransform>();
+        const gr::property_map                  own      = registeredMap<qa_registration::FpgaTransform>();
+        static constexpr std::array<Label, 1UZ> kDeprecated{labels::status::deprecated};
+        const gr::property_map                  another = gr::block::attributesToMap(gr::block::Attributes{.version = Version{declared.version + 1U}, .labels = kDeprecated}, std::nullopt);
+        expect(another != own);
+
+        const auto refusesKey = [&key](const std::expected<gr::settings::Values, gr::settings::Rejected>& result) { //
+            return !result.has_value() && std::ranges::any_of(result.error(), [&key](const gr::settings::Rejection& entry) { return entry.key == key; });
+        };
+
+        gr::BlockWrapper<qa_registration::FpgaTransform> block;
+        expect(carriesEntry(block, own));
+        expect(refusesKey(block.set({{key, gr::pmt::Value(another)}}))) << "no setting takes the Attributes key";
+        expect(carriesEntry(block, own)) << "the Attributes entry is the type's";
+        expect(eq(block.version(), declared.version));
+        expect(block.status() == std::vector<std::string>{"experimental"});
+
+        gr::BlockWrapper<qa_registration::Filter> undeclared;
+        expect(refusesKey(undeclared.set({{key, gr::pmt::Value(another)}})));
+        expect(!undeclared.metaInformation().contains(key)) << "a type that declares nothing carries no Attributes entry";
+    };
+
+    "a declared role stands, and a block that declares none reads one from its stream ports"_test = [] {
+        using gr::block::portRoleOf;
+        using gr::block::roleOf;
+        using Role = std::optional<Label>;
+        expect(roleOf<qa_registration::RadioSource>() == Role{labels::role::source});
+        expect(portRoleOf<qa_registration::RadioSource>() == Role{labels::role::source}) << "a declaration may confirm the ports";
+        expect(roleOf<qa_registration::RadioSink>() == Role{labels::role::sink});
+        expect(portRoleOf<qa_registration::RadioSink>() == Role{labels::role::sink});
+        expect(roleOf<qa_registration::FpgaTransform>() == Role{labels::role::processor}) << "holding a device makes no transceiver";
+        expect(roleOf<qa_registration::RadioCombiningSink>() == Role{labels::role::sink}) << "a dynamic port collection counts as one port";
+        expect(roleOf<qa_registration::RadioControlledSource>() == Role{labels::role::source}) << "a message port counts for nothing";
+        expect(roleOf<qa_registration::RotatorController>() == Role{labels::role::transceiver});
+        expect(portRoleOf<qa_registration::RotatorController>() == Role{}) << "no stream port reads no role";
+        expect(roleOf<qa_registration::ControlOnly>() == Role{}) << "a control-only block that declares no role has none";
+        expect(roleOf<qa_registration::Antenna>() == Role{labels::role::notation}) << "no stream port and plane/notation read notation";
+        expect(roleOf<qa_registration::ContradictedSource>() == Role{labels::role::source});
+        expect(portRoleOf<qa_registration::ContradictedSource>() == Role{labels::role::sink}) << "the declaration and the ports disagree, and both are kept";
+
+        const gr::property_map sourceMap = registeredMap<qa_registration::RadioSource>();
+        expect(wordsAt(sourceMap, "labels") == std::vector<std::string>{"family/qa", "role/source", "holds/device", "ingests/rf"});
+        expect(eq(wordAt(sourceMap, "role"), "source"sv)) << "the map carries the role the ports read beside the declared one";
+        expect(eq(wordAt(registeredMap<qa_registration::ContradictedSource>(), "role"), "sink"sv));
+        expect(!registeredMap<qa_registration::ControlOnly>().contains("role"sv));
+        expect(!registeredMap<qa_registration::RotatorController>().contains("role"sv));
+        expect(eq(wordAt(registeredMap<qa_registration::Antenna>(), "role"), "notation"sv));
+
+        const gr::BlockWrapper<qa_registration::RadioSource> source;
+        const gr::BlockWrapper<qa_registration::RadioSink>   sink;
+        expect(carriesEntry(source, sourceMap));
+        expect(carriesEntry(sink, registeredMap<qa_registration::RadioSink>()));
+        expect(eq(gr::block::attributesOf(sink).role(), "sink"sv)) << "the declared role answers first";
+    };
+
+    "describe() refuses a label given twice, a second word in a class of one, a malformed word and a seventeenth label"_test = [] {
+        using qa_registration::Describable;
+        static_assert(Describable<labels::role::source, labels::holds::device, labels::holds::storage>);
+        static_assert(!Describable<labels::holds::device, labels::holds::device>);
+        static_assert(!Describable<labels::role::source, labels::role::sink>);
+        static_assert(!Describable<labels::compute::gpu, labels::compute::fpga>);
+        static_assert(!Describable<qa_registration::kQaFamily, qa_registration::kOtherFamily>);
+        static_assert(!Describable<qa_registration::kUpperCaseWord>);
+        static_assert(Describable<labels::emits::rf, labels::emits::sound, labels::emits::light, labels::emits::motion, labels::emits::electrical, labels::emits::ambient, labels::emits::time, labels::emits::storage, //
+            labels::emits::network, labels::emits::ipc, labels::emits::graphical, labels::emits::text, labels::ingests::rf, labels::ingests::sound, labels::ingests::light, labels::ingests::motion>);
+        static_assert(!Describable<labels::emits::rf, labels::emits::sound, labels::emits::light, labels::emits::motion, labels::emits::electrical, labels::emits::ambient, labels::emits::time, labels::emits::storage, //
+                      labels::emits::network, labels::emits::ipc, labels::emits::graphical, labels::emits::text, labels::ingests::rf, labels::ingests::sound, labels::ingests::light, labels::ingests::motion, labels::ingests::time>);
+        expect(eq(gr::block::kMaxLabels, 16UZ));
+    };
+
+    "the map round-trips, and a word outside the vocabulary is carried and marked"_test = [] {
+        static constexpr auto  kDeclared = gr::block::describe(7U, labels::status::deprecated, qa_registration::kQaGpib, qa_registration::kQaFamily, labels::role::sink, labels::emits::storage, labels::status::experimental);
+        const gr::property_map map       = gr::block::attributesToMap(kDeclared, labels::role::processor);
+        expect(wordsAt(map, "labels") == std::vector<std::string>{"family/qa", "role/sink", "holds/gpib", "emits/storage", "status/deprecated", "status/experimental"});
+
+        std::vector<std::string> rejected;
+        const AttributesRead     read = gr::block::attributesFromMap(map, gr::block::coreVocabulary(), rejected);
+        expect(rejected.empty()) << "well-formed words of known classes reject nothing";
+        expect(eq(read.version, Version{7U}));
+        expect(eq(read.readRole, "processor"s));
+        expect(eq(read.role(), "sink"sv));
+        expect(gr::block::attributesToMap(read) == map);
+        expect(read.words(LabelClass::Status) == std::vector<std::string_view>{"deprecated", "experimental"});
+
+        const auto gpib = std::ranges::find(read.labels, "gpib"s, &LabelRead::word);
+        expect(fatal(gpib != read.labels.cend())) << "a word core does not define is kept";
+        expect(!gpib->known) << "and marked outside the vocabulary it was read against";
+        expect(std::ranges::find(read.labels, "sink"s, &LabelRead::word)->known) << "a core word is known";
+
+        gr::BlockRegistry registry;
+        expect(qa_registration::insertAs<qa_registration::ControlOnly>(registry, "qa::ControlOnly"));
+        expect(qa_registration::insertAs<qa_registration::RadioSource>(registry, "qa::RadioSource"));
+        const AttributesRead againstRegistry = gr::block::attributesFromMap(map, registry.vocabulary());
+        expect(std::ranges::all_of(againstRegistry.labels, &LabelRead::known)) << "a registration brings its words into the registry's vocabulary";
+
+        const gr::property_map nothingKnown = gr::block::attributesToMap(gr::block::Attributes{}, std::nullopt);
+        expect(eq(nothingKnown.size(), 1UZ)) << "only the version, which always has a value";
+        expect(eq(nothingKnown.at("version").value_or(Version{}), gr::block::kDefaultVersion));
+    };
+
+    "a label under no class, a malformed word and a second word in a class of one are rejected with a line each"_test = [] {
+        const gr::property_map   stated{{"version", std::string("two")}, {"role", std::int64_t{5}},
+              {"labels", gr::Tensor<gr::pmt::Value>(std::pmr::vector<gr::pmt::Value>{gr::pmt::Value(std::string("rf")), gr::pmt::Value(std::string("shade/red")), gr::pmt::Value(std::string("emits/RF")), gr::pmt::Value(std::int64_t{3}), //
+                             gr::pmt::Value(std::string("role/source")), gr::pmt::Value(std::string("role/sink")), gr::pmt::Value(std::string("holds/device")), gr::pmt::Value(std::string("holds/device")), gr::pmt::Value(std::string("emits/tachyon"))})}};
+        std::vector<std::string> rejected;
+        const AttributesRead     read   = gr::block::attributesFromMap(stated, gr::block::coreVocabulary(), rejected);
+        const auto               keysOf = [](const std::vector<std::string>& lines) { return lines | std::views::transform([](const std::string& line) { return line.substr(0UZ, line.find(':')); }) | std::ranges::to<std::vector>(); };
+        expect(keysOf(rejected) == std::vector<std::string>{"version", "labels", "labels", "labels", "labels", "labels", "labels", "role"}) << "one line per rejected entry, under its key";
+
+        expect(eq(read.version, gr::block::kDefaultVersion));
+        const std::vector<std::string> kept = read.labels | std::views::transform(&LabelRead::text) | std::ranges::to<std::vector>();
+        expect(kept == std::vector<std::string>{"role/source", "holds/device", "emits/tachyon"}) << "the first word of a class of one is kept, and an unknown word under a known class";
+
+        std::vector<std::string> notAList;
+        std::ignore = gr::block::attributesFromMap(gr::property_map{{"labels", std::string("holds/device")}}, gr::block::coreVocabulary(), notAList);
+        expect(keysOf(notAList) == std::vector<std::string>{"labels"});
+        expect(eq(gr::block::attributesFromMap(gr::property_map{{"version", std::int64_t{-1}}}).version, gr::block::kDefaultVersion));
+        std::vector<std::string> tooLarge;
+        expect(eq(gr::block::attributesFromMap(gr::property_map{{"version", std::int64_t{1} << 40}}, gr::block::coreVocabulary(), tooLarge).version, gr::block::kDefaultVersion));
+        expect(keysOf(tooLarge) == std::vector<std::string>{"version"}) << "a version past the largest one reads 1";
+    };
+
+    "the registry's vocabulary holds core's words and each registration's, with every meaning and the physical reading"_test = [] {
+        gr::BlockRegistry registry;
+        expect(qa_registration::insertAs<qa_registration::RadioSource>(registry, "qa::RadioSource"));
+        expect(qa_registration::insertAs<qa_registration::ControlOnly>(registry, "qa::ControlOnly"));
+        static constexpr auto kOtherMeaning = gr::block::describe(1U, labels::family("qa", "Radios the suite registers a second time."));
+        expect(registry.insert("qa::Second", "", &qa_registration::makeBlock<qa_registration::Filter>, {}, gr::block::Attributes(kOtherMeaning).labels));
+
+        const gr::block::Vocabulary& vocabulary = registry.vocabulary();
+        const auto*                  source     = vocabulary.find(LabelClass::Role, "source");
+        expect(fatal(source != nullptr)) << "core's words seed every registry";
+        expect(source->meanings == std::vector<std::string>{std::string(labels::role::source.meaning)});
+
+        const auto* family = vocabulary.find(LabelClass::Family, "qa");
+        expect(fatal(family != nullptr));
+        expect(family->meanings == std::vector<std::string>{"Radios of the registration suite.", "Radios the suite registers a second time."}) << "two meanings of one word, in registration order";
+        expect(vocabulary.find(LabelClass::Holds, "gpib") != nullptr) << "a word of a class core defines, declared by a block";
+        expect(vocabulary.find(LabelClass::Holds, "absent") == nullptr);
+
+        expect(vocabulary.physical(LabelClass::Emits, "rf"));
+        expect(vocabulary.physical(LabelClass::Emits, "time"));
+        expect(!vocabulary.physical(LabelClass::Emits, "storage"));
+        expect(!vocabulary.physical(LabelClass::Ingests, "text"));
+        expect(vocabulary.physical(LabelClass::Emits, "tachyon")) << "an emits word the vocabulary does not know reads as physical";
+        expect(eq(vocabulary.words(LabelClass::Compute).size(), 5UZ));
+        expect(eq(vocabulary.words(LabelClass::Status).size(), 2UZ));
+
+        std::vector<std::string>    rejected;
+        const gr::block::Vocabulary copied = gr::block::vocabularyFromMap(gr::block::vocabularyToMap(vocabulary), rejected);
+        expect(rejected.empty());
+        expect(copied == vocabulary) << "the map form that crosses the plugin boundary keeps every meaning and flag";
+    };
+
+    "the identity rule finds a family's source and sink by their declared labels alone"_test = [] {
+        gr::BlockRegistry registry;
+        expect(qa_registration::insertAs<qa_registration::RadioSource>(registry, "qa::RadioSource"));
+        expect(qa_registration::insertAs<qa_registration::RadioSink>(registry, "qa::RadioSink"));
+        expect(qa_registration::insertAs<qa_registration::FpgaTransform>(registry, "qa::FpgaTransform"));
+        expect(qa_registration::insertAs<qa_registration::RadioControlledSource>(registry, "qa::RadioControlledSource"));
+
+        const auto keysWith = [&registry](const Label& family, const Label& role) {
+            std::vector<std::string> keys;
+            for (const std::string& key : registry.keys()) {
+                const AttributesRead read = gr::block::attributesFromMap(registry.attributes(key).value_or(gr::property_map{}));
+                if (read.has(family) && read.has(role)) {
+                    keys.push_back(key);
+                }
+            }
+            return keys;
+        };
+        expect(keysWith(qa_registration::kQaFamily, labels::role::source) == std::vector<std::string>{"qa::RadioSource"}) << "a declared source, and not a block whose ports read source";
+        expect(keysWith(qa_registration::kQaFamily, labels::role::sink) == std::vector<std::string>{"qa::RadioSink"});
+        expect(keysWith(qa_registration::kQaFamily, labels::role::processor).empty()) << "a role read from the ports never matches";
+        expect(keysWith(qa_registration::kOtherFamily, labels::role::source).empty());
     };
 
     "two versions of one key coexist; the newest answers a caller that names none, and each version its pin"_test = [] {
@@ -258,15 +658,18 @@ const boost::ut::suite<"block status and version"> blockStatusTests = [] {
         expect(fatal(pinned != nullptr));
         expect(eq(pinned->version(), Version{1U}));
         expect(pinned->pinnedVersion() == std::optional<Version>{1U});
-        expect(pinned->status().deprecated);
+        expect(std::ranges::contains(pinned->status(), "deprecated"s));
         expect(registry.create("qa::Filter", Version{7U}, {}) == nullptr) << "a version that was never registered is a miss, not a substitution";
 
-        expect(registry.status("qa::Filter", 1U) == std::optional<Status>{Status{.deprecated = true, .experimental = true}});
-        expect(registry.status("qa::Filter", 2U) == std::optional<Status>{Status{}});
-        expect(!registry.status("qa::Filter", 3U).has_value());
+        expect(registry.attributes("qa::Filter") == std::optional<gr::property_map>{registeredMap<qa_registration::FilterV2>()});
+        expect(registry.attributes("qa::Filter", 1U) == std::optional<gr::property_map>{registeredMap<qa_registration::FilterV1>()});
+        expect(!registry.attributes("qa::Filter", 3U).has_value());
+        expect(registry.status("qa::Filter", 1U) == std::optional<std::vector<std::string>>{{"deprecated", "experimental"}});
+        expect(registry.status("qa::Filter", 2U) == std::optional<std::vector<std::string>>{std::vector<std::string>{}});
 
         expect(registry.versions("qa::NoSuchBlock").empty());
         expect(!registry.newestVersion("qa::NoSuchBlock").has_value());
+        expect(!registry.attributes("qa::NoSuchBlock").has_value());
         expect(!registry.status("qa::NoSuchBlock", 1U).has_value());
     };
 
@@ -278,4 +681,10 @@ const boost::ut::suite<"block status and version"> blockStatusTests = [] {
         expect(that % registry.refused().empty());
     };
 
+    "the registry files an entry under the version its map states, and 1 for an empty map"_test = [] {
+        gr::BlockRegistry registry;
+        expect(registry.insert("qa::Stated", "", &qa_registration::makeBlock<qa_registration::Filter>, gr::block::attributesToMap(gr::block::Attributes{.version = 3U}, std::nullopt)));
+        expect(registry.insert("qa::Stated", "", &qa_registration::makeBlock<qa_registration::Filter>, gr::property_map{}));
+        expect(registry.versions("qa::Stated") == std::vector<Version>{1U, 3U});
+    };
 };

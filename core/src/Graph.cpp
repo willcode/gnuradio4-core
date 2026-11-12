@@ -59,7 +59,13 @@ std::expected<std::shared_ptr<BlockModel>, Error> Graph::emplaceBlock(std::strin
     // keeps the blocks it held. A registered or plugin-provided type declares nothing and takes its whole map.
     detail::RecipeParameterSplit split = detail::splitRecipeParameters(*_pluginLoader, type, std::move(initialSettings));
     if (split.fromDefinition) {
-        std::expected<std::shared_ptr<BlockModel>, Error> composite = detail::instantiateRecipe(*_pluginLoader, type, detail::remainingName(split), split);
+        // instantiateRecipe() throws for a setting the composite or a block inside it refuses
+        std::expected<std::shared_ptr<BlockModel>, Error> composite;
+        try {
+            composite = detail::instantiateRecipe(*_pluginLoader, type, detail::remainingName(split), split);
+        } catch (const gr::exception& refusal) {
+            return std::unexpected(Error(refusal));
+        }
         if (!composite.has_value()) {
             return std::unexpected(composite.error());
         }
@@ -69,10 +75,14 @@ std::expected<std::shared_ptr<BlockModel>, Error> Graph::emplaceBlock(std::strin
     }
 
     initialSettings = std::move(split.remaining);
-    if (std::shared_ptr<BlockModel> block_load = _pluginLoader->instantiate(type, initialSettings); block_load) {
-        return add(block_load);
-    } else if (std::shared_ptr<SchedulerModel> scheduler_load = _pluginLoader->instantiateScheduler(type, initialSettings); scheduler_load) {
-        return add(SchedulerModel::asBlockModelPtr(scheduler_load));
+    try { // a constructor throws for a value it refuses, a scheduler's among them
+        if (std::shared_ptr<BlockModel> block_load = _pluginLoader->instantiate(type, initialSettings); block_load) {
+            return add(block_load);
+        } else if (std::shared_ptr<SchedulerModel> scheduler_load = _pluginLoader->instantiateScheduler(type, initialSettings); scheduler_load) {
+            return add(SchedulerModel::asBlockModelPtr(scheduler_load));
+        }
+    } catch (const gr::exception& refusal) {
+        return std::unexpected(Error(refusal));
     }
     return std::unexpected(Error(std::format("Cannot create block '{}'", type)));
 }
@@ -106,15 +116,19 @@ std::expected<std::pair<std::shared_ptr<BlockModel>, std::shared_ptr<BlockModel>
         newBlock = std::move(*pinned);
     } else {
         detail::RecipeParameterSplit split = detail::splitRecipeParameters(*_pluginLoader, type, properties);
-        if (split.fromDefinition) {
-            std::expected<std::shared_ptr<BlockModel>, Error> composite = detail::instantiateRecipe(*_pluginLoader, type, detail::remainingName(split), split);
-            if (!composite.has_value()) {
-                return std::unexpected(composite.error());
+        try { // instantiateRecipe() and a constructor throw for a setting they refuse
+            if (split.fromDefinition) {
+                std::expected<std::shared_ptr<BlockModel>, Error> composite = detail::instantiateRecipe(*_pluginLoader, type, detail::remainingName(split), split);
+                if (!composite.has_value()) {
+                    return std::unexpected(composite.error());
+                }
+                newBlock = std::move(*composite);
             }
-            newBlock = std::move(*composite);
-        }
-        if (!newBlock) {
-            newBlock = _pluginLoader->instantiate(type, split.remaining);
+            if (!newBlock) {
+                newBlock = _pluginLoader->instantiate(type, split.remaining);
+            }
+        } catch (const gr::exception& refusal) {
+            return std::unexpected(Error(refusal));
         }
     }
     if (!newBlock) {

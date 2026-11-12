@@ -117,13 +117,16 @@ inline RecipeParameterSplit splitRecipeParameters(PluginLoader& loader, std::str
 }
 
 /// loads a split's `remaining` keys into `block`'s settings, and each key the block declares no setting of into its
-/// `meta_information`. Throws `settings::RefusedSettings` for a refused key, naming the block and its type
+/// `meta_information`. The `Attributes` entry holds the type's declaration, and its key is refused. Throws
+/// `settings::RefusedSettings` for a refused key, naming the block and its type
 inline void loadRemainingSettings(BlockModel& block, std::string_view blockName, std::string_view blockType, const property_map& remaining) {
     const std::set<std::string> writable = block.writableMembers();
     property_map                changes;
     for (const auto& [key, value] : remaining) {
         if (writable.contains(std::string(key))) {
             changes.insert_or_assign(key, value);
+        } else if (std::string_view(key) == gr::block::kAttributesMetaKey) {
+            throw settings::RefusedSettings(std::format("block '{}' of type '{}' declares no setting named '{}'", blockName, blockType, gr::block::kAttributesMetaKey), settings::Rejected{settings::Rejection{.key = std::string(gr::block::kAttributesMetaKey), .reason = "unknown setting"}}, block.uniqueName());
         } else {
             block.metaInformation().insert_or_assign(key, value);
         }

@@ -558,14 +558,14 @@ public:
     [[nodiscard]] virtual UICategory uiCategory() const { return UICategory::None; }
 
     /**
-     * @brief The revision of the block type this instance is, and the qualities the type declares.
+     * @brief The revision of the block type this instance is, and the words of the class `status` the type declares.
      *
-     * Reported, never acted on. A type that declares neither is version `block::kDefaultVersion` with every flag
-     * false.
+     * Both read the instance's `block::kAttributesMetaKey` entry. Reported, never acted on. A type that declares no
+     * attributes is version `block::kDefaultVersion` with no status word.
      */
-    [[nodiscard]] virtual block::Version version() const noexcept { return block::kDefaultVersion; }
+    [[nodiscard]] block::Version version() const noexcept;
 
-    [[nodiscard]] virtual block::Status status() const noexcept { return {}; }
+    [[nodiscard]] std::vector<std::string> status() const;
 
     /// The version the caller asked for by name, when it pinned one; nothing when it took the newest.
     [[nodiscard]] std::optional<block::Version> pinnedVersion() const noexcept { return _pinnedVersion; }
@@ -639,6 +639,39 @@ public:
     // index then resolves to the port now at that index. Connect to an exported port by its exported name.
     [[nodiscard]] virtual std::expected<void, Error> exportPort(bool exportFlag, std::string_view uniqueBlockName, PortDirection portDirection, std::string_view portName, std::string_view exportedName, std::source_location location = std::source_location::current());
 };
+
+namespace block {
+
+/// The attributes an instance carries under `kAttributesMetaKey` in its meta_information, read against `vocabulary`;
+/// version 1 and no label when it carries none.
+[[nodiscard]] inline AttributesRead attributesOf(const BlockModel& model, const Vocabulary& vocabulary = coreVocabulary()) {
+    const property_map& meta     = model.metaInformation();
+    const auto          entry    = meta.find(kAttributesMetaKey);
+    const property_map* declared = entry == meta.cend() ? nullptr : entry->second.get_if<property_map>();
+    return declared == nullptr ? AttributesRead{} : attributesFromMap(*declared, vocabulary);
+}
+
+} // namespace block
+
+inline block::Version BlockModel::version() const noexcept {
+    const property_map& meta     = metaInformation();
+    const auto          entry    = meta.find(block::kAttributesMetaKey);
+    const property_map* declared = entry == meta.cend() ? nullptr : entry->second.get_if<property_map>();
+    if (declared == nullptr) {
+        return block::kDefaultVersion;
+    }
+    const auto version = declared->find(block::kVersionKey);
+    return version == declared->cend() ? block::kDefaultVersion : block::detail::versionFrom(version->second).value_or(block::kDefaultVersion);
+}
+
+inline std::vector<std::string> BlockModel::status() const {
+    const block::AttributesRead read = block::attributesOf(*this);
+    std::vector<std::string>    words;
+    for (const std::string_view word : read.words(block::LabelClass::Status)) {
+        words.emplace_back(word);
+    }
+    return words;
+}
 
 // two edges may name one and the same output port by index, by name, or — across a subgraph
 // boundary — through the subgraph's exported alias of an interior port, so differing
@@ -937,9 +970,6 @@ public:
     [[nodiscard]] block::Category blockCategory() const override { return T::blockCategory; }
 
     [[nodiscard]] UICategory uiCategory() const override { return T::DrawableControl::kCategory; }
-
-    [[nodiscard]] block::Version version() const noexcept override { return block::versionOf<T>(); }
-    [[nodiscard]] block::Status  status() const noexcept override { return block::statusOf<T>(); }
 
     [[nodiscard]] gr::Ratio  resamplingRatio() const noexcept override { return {static_cast<std::int32_t>(blockRef().input_chunk_size), static_cast<std::int32_t>(blockRef().output_chunk_size)}; }
     [[nodiscard]] gr::Size_t stride() const noexcept override { return blockRef().stride; }

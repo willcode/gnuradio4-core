@@ -8,7 +8,7 @@ namespace precedence {
 struct Newer : gr::Block<Newer> {
     using Description = gr::Doc<"version 2 of the block the precedence plugins offer">;
 
-    static constexpr gr::block::Version version = 2U;
+    static constexpr auto attributes = gr::block::describe(2U);
 
     gr::PortIn<float>  in;
     gr::PortOut<float> out;

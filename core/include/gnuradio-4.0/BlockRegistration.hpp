@@ -46,7 +46,10 @@
 // The layout of `CircularBuffer`'s shared state crosses the boundary with the stream ring. The host asks a plugin's
 // port through a virtual call whether that ring is host-accessible.
 // `gr_plugin_base` ends with `blockVersions()` and `createPinnedBlock()`, through which a host reaches a plugin's block
-// at a pinned version, and a `BlockRegistration` carries the version and the status of its type.
+// at a pinned version, then with `blockAttributes()`, the attributes map of one registered version, and
+// `blockVocabulary()`, the words its blocks declare. `BlockModel` carries no `version()` or `status()` virtual: both read
+// the block's attributes from its meta information. A `BlockRegistration` carries the attributes, the labels and the
+// version of its type.
 #define GR_PLUGIN_CURRENT_ABI_VERSION 19
 
 namespace gr {

@@ -11,6 +11,8 @@ struct PreviousSchedulerPlugin final : gr_plugin_base {
     std::unique_ptr<gr::SchedulerModel> createScheduler(std::string_view, const gr::property_map&) override { return std::make_unique<gr::SchedulerWrapper<gr::scheduler::Simple<>>>(); }
     std::vector<gr::block::Version>     blockVersions(std::string_view) const override { return {}; }
     std::unique_ptr<gr::BlockModel>     createPinnedBlock(std::string_view, gr::block::Version, const gr::property_map&) override { return {}; }
+    std::optional<gr::property_map>     blockAttributes(std::string_view, gr::block::Version) const override { return std::nullopt; }
+    gr::property_map                    blockVocabulary() const override { return {}; }
 };
 } // namespace
 

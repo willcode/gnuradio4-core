@@ -361,6 +361,11 @@ inline LoadedBlocks loadGraphFromMap(PluginLoader& loader, gr::Graph& resultGrap
                 return;
             }
             for (const auto& [key, value] : *meta) {
+                // An instance's Attributes entry is its type's declaration alone. The file's copy is skipped, and a
+                // type that declares no attributes carries no such entry.
+                if (std::string_view(key) == block::kAttributesMetaKey) {
+                    continue;
+                }
                 createdBlock.metaInformation().try_emplace(key, value);
             }
         };
@@ -444,9 +449,12 @@ inline LoadedBlocks loadGraphFromMap(PluginLoader& loader, gr::Graph& resultGrap
             // A registered block is constructed with its whole map, so that its constructor sees the values it runs
             // with. A definition takes only its exported parameters.
             const property_map& constructedWith = split.fromDefinition ? split.exported : parameters;
-            // no `version` key means the newest registered version; a definition has no versions
-            const std::optional<block::Version> pinnedVersion = split.fromDefinition ? std::nullopt : pinnedVersionOf(grcBlock, blockType);
-            const auto                          instantiated  = pinnedVersion.has_value() ? loader.instantiatePinnedOrError(blockType, *pinnedVersion, constructedWith) : loader.instantiateOrError(blockType, constructedWith);
+            // no `version` key means the newest registered version. A definition holds the one version
+            // block::kDefaultVersion; another pin on it, or a pin where the registry holds the type too, is the
+            // pinned instantiation's to build or refuse
+            const std::optional<block::Version> pinnedVersion    = pinnedVersionOf(grcBlock, blockType);
+            const bool                          buildsDefinition = split.fromDefinition && (!pinnedVersion.has_value() || (*pinnedVersion == block::kDefaultVersion && loader.blockVersions(blockType).empty()));
+            const auto                          instantiated     = (pinnedVersion.has_value() && !buildsDefinition) ? loader.instantiatePinnedOrError(blockType, *pinnedVersion, constructedWith) : loader.instantiateOrError(blockType, constructedWith);
             if (!instantiated.has_value()) {
                 throw gr::exception(std::format("Unable to create block '{}' of type '{}': {}", blockName, blockType, instantiated.error().message));
             }
@@ -979,6 +987,11 @@ inline std::expected<std::shared_ptr<gr::BlockModel>, gr::Error> detail::instant
                     return std::unexpected(attached.error());
                 }
             }
+        }
+        // a definition is the type of the block it instantiates, so the block carries the definition's attributes
+        // as a registered type's instance carries its type's; a definition that declares none writes no entry
+        if (!def.attributes.empty()) {
+            blocks.front()->metaInformation().insert_or_assign(std::pmr::string(block::kAttributesMetaKey), def.attributes);
         }
         return blocks.front();
     } catch (const settings::RefusedSettings&) { // the caller receives the refused entries

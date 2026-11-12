@@ -10,6 +10,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -85,15 +86,19 @@ template<typename TEntry, typename TSame>
  *
  * `name` and `alias` are the strings the typed `insert<TBlock>()` path would have derived for the
  * same block, so a declaration-only registration unit can hand them to `insertBlockFactory()`
- * without naming the type. `version` and `status` are read in `makeBlockRegistration<TBlock>()`,
- * where the type is still named, so the unit that carries them names none either.
+ * without naming the type. `attributes` and `labels` are read in `makeBlockRegistration<TBlock>()`,
+ * where the type is still named, so the unit that carries them names none either. `attributes` is the
+ * map form of what the type declares, version included, and empty for a type that declares nothing.
+ * `labels` views the type's declared labels, with their meanings, in the definition unit's static
+ * storage; the registry copies them into its vocabulary.
  */
 struct BlockRegistration {
-    std::string    name;
-    std::string    alias;
-    BlockFactory   factory = nullptr;
-    block::Version version = block::kDefaultVersion;
-    block::Status  status{};
+    std::string                   name;
+    std::string                   alias;
+    BlockFactory                  factory = nullptr;
+    property_map                  attributes{};
+    std::span<const block::Label> labels{};
+    block::Version                version = block::kDefaultVersion; ///< the version `attributes` states, so that a registry reads no map to file the entry
 };
 
 /// The registry alias for a block registered as `alias` with template parameters `aliasParameters`.
@@ -120,10 +125,10 @@ class GeneralRegistry {
         return std::make_unique<TWrapper<TBlock>>(std::move(params));
     }
 
-    /// one registered revision of one key: its factory and what the type declares
+    /// one registered revision of one key: its factory and the map form of the attributes the type declares
     struct TVersionHandler {
         decltype(this_t::factoryProto)* createFunction = nullptr;
-        block::Status                   status{};
+        property_map                    attributes{};
     };
 
     struct TTypeHandler {
@@ -164,6 +169,7 @@ private:
     std::map<std::string, RecordedAbiVersion, std::less<>> _abiVersions;
     std::map<std::string, TVersions, std::less<>>          _versions;
     std::vector<Refusal>                                   _refused;
+    block::Vocabulary                                      _vocabulary = block::coreVocabulary();
 
     [[nodiscard]] const TVersionHandler* versionHandlerFor(std::string_view blockName, block::Version version) const {
         const auto versionsIt = _versions.find(blockName);
@@ -203,13 +209,14 @@ public:
     GeneralRegistry(const this_t& other)            = delete;
     GeneralRegistry& operator=(const this_t& other) = delete;
 
-    GeneralRegistry(this_t&& other) noexcept : _blockTypeHandlers(std::exchange(other._blockTypeHandlers, {})), _abiVersions(std::exchange(other._abiVersions, {})), _versions(std::exchange(other._versions, {})), _refused(std::exchange(other._refused, {})) {}
+    GeneralRegistry(this_t&& other) noexcept : _blockTypeHandlers(std::exchange(other._blockTypeHandlers, {})), _abiVersions(std::exchange(other._abiVersions, {})), _versions(std::exchange(other._versions, {})), _refused(std::exchange(other._refused, {})), _vocabulary(std::exchange(other._vocabulary, {})) {}
     GeneralRegistry& operator=(this_t&& other) noexcept {
         auto tmp = std::move(other);
         std::swap(_blockTypeHandlers, tmp._blockTypeHandlers);
         std::swap(_abiVersions, tmp._abiVersions);
         std::swap(_versions, tmp._versions);
         std::swap(_refused, tmp._refused);
+        std::swap(_vocabulary, tmp._vocabulary);
         return *this;
     }
     ~GeneralRegistry() = default;
@@ -218,16 +225,24 @@ public:
     /**
      * @brief Adds an entry a generated definition unit already produced: nothing here names the block type.
      *
-     * The entry is filed under its key and, when it has one, its alias, each at `version`. Each of the two keys follows
-     * `detail::claimVersion()`: the first registration of a key at a version holds it, the same factory offered again
-     * adds nothing, and another factory is refused and recorded in `refused()`. A key names the alias of the first
-     * registration that holds both the key and the alias. A key the entry is not refused under records `abiVersion`. Its
-     * default argument is evaluated at the call site. The entry therefore records the `GR_PLUGIN_CURRENT_ABI_VERSION` of
-     * the translation unit that registers, whichever copy of this function runs. Returns whether it added a key or a
-     * version.
+     * The entry is filed under its key and, when it has one, its alias, each at the version `attributes` states, and
+     * `block::kDefaultVersion` when it states none. The `labels` join the vocabulary when the entry adds a key or a
+     * version. Each of the two keys follows `detail::claimVersion()`: the first
+     * registration of a key at a version holds it, the same factory offered again adds nothing, and another factory is
+     * refused and recorded in `refused()`. A key names the alias of the first registration that holds both the key and
+     * the alias. A key the entry is not refused under records `abiVersion`. Its default argument is evaluated at the
+     * call site. The entry therefore records the `GR_PLUGIN_CURRENT_ABI_VERSION` of the translation unit that registers,
+     * whichever copy of this function runs. Returns whether it added a key or a version.
      */
-    bool insert(std::string_view name, std::string_view alias, decltype(this_t::factoryProto)* factory, block::Version version = block::kDefaultVersion, block::Status status = {}, std::uint8_t abiVersion = GR_PLUGIN_CURRENT_ABI_VERSION) {
-        const TVersionHandler entry{.createFunction = factory, .status = status};
+    bool insert(std::string_view name, std::string_view alias, decltype(this_t::factoryProto)* factory, property_map attributes = {}, std::span<const block::Label> labels = {}, std::uint8_t abiVersion = GR_PLUGIN_CURRENT_ABI_VERSION) {
+        const block::Version version = block::attributesFromMap(attributes).version;
+        return insertAtVersion(name, alias, factory, std::move(attributes), labels, version, abiVersion);
+    }
+
+    /// As `insert()`, for a caller that already knows the version, so that nothing here reads the attributes map. A
+    /// definition unit hands its version over as it hands over `attributes`.
+    bool insertAtVersion(std::string_view name, std::string_view alias, decltype(this_t::factoryProto)* factory, property_map attributes, std::span<const block::Label> labels, block::Version version, std::uint8_t abiVersion = GR_PLUGIN_CURRENT_ABI_VERSION) {
+        const TVersionHandler entry{.createFunction = factory, .attributes = std::move(attributes)};
 
         const detail::Claim nameClaim = claim(name, version, entry);
         bool                added     = nameClaim == detail::Claim::Added;
@@ -244,15 +259,21 @@ public:
                 named = std::string(alias);
             }
         }
+        if (added) {
+            for (const block::Label& label : labels) {
+                _vocabulary.add(label);
+            }
+        }
         return added;
     }
 
     template<BlockLike TBlock>
     bool insert(std::string_view alias = "", std::string_view aliasParameters = "", std::uint8_t abiVersion = GR_PLUGIN_CURRENT_ABI_VERSION) {
-        return insert(gr::meta::type_name<TBlock>(), makeRegistryAlias(alias, aliasParameters), defaultFactory<TBlock>, block::versionOf<TBlock>(), block::statusOf<TBlock>(), abiVersion);
+        return insert(gr::meta::type_name<TBlock>(), makeRegistryAlias(alias, aliasParameters), defaultFactory<TBlock>, block::detail::declaredAttributesMap<TBlock>(), block::attributesOf<TBlock>().labels, abiVersion);
     }
 #else
-    bool insert([[maybe_unused]] std::string_view name, [[maybe_unused]] std::string_view alias, [[maybe_unused]] decltype(this_t::factoryProto)* factory, [[maybe_unused]] block::Version version = block::kDefaultVersion, [[maybe_unused]] block::Status status = {}, [[maybe_unused]] std::uint8_t abiVersion = GR_PLUGIN_CURRENT_ABI_VERSION) { return false; }
+    bool insertAtVersion([[maybe_unused]] std::string_view name, [[maybe_unused]] std::string_view alias, [[maybe_unused]] decltype(this_t::factoryProto)* factory, [[maybe_unused]] property_map attributes, [[maybe_unused]] std::span<const block::Label> labels, [[maybe_unused]] block::Version version, [[maybe_unused]] std::uint8_t abiVersion = GR_PLUGIN_CURRENT_ABI_VERSION) { return false; }
+    bool insert([[maybe_unused]] std::string_view name, [[maybe_unused]] std::string_view alias, [[maybe_unused]] decltype(this_t::factoryProto)* factory, [[maybe_unused]] property_map attributes = {}, [[maybe_unused]] std::span<const block::Label> labels = {}, [[maybe_unused]] std::uint8_t abiVersion = GR_PLUGIN_CURRENT_ABI_VERSION) { return false; }
 
     template<BlockLike TBlock>
     requires std::is_constructible_v<TBlock, property_map>
@@ -306,11 +327,36 @@ public:
         return std::prev(versionsIt->second.cend())->first;
     }
 
-    /// what that one registration declares, or nothing when the key or the version is not registered
-    [[nodiscard]] std::optional<block::Status> status(std::string_view blockName, block::Version version) const {
-        const TVersionHandler* entry = versionHandlerFor(blockName, version);
-        return entry == nullptr ? std::nullopt : std::optional<block::Status>{entry->status};
+    /// the attributes map of the newest version registered under `blockName`, empty for a type that declares none;
+    /// nothing when the key is not registered
+    [[nodiscard]] std::optional<property_map> attributes(std::string_view blockName) const {
+        const std::optional<block::Version> newest = newestVersion(blockName);
+        return newest.has_value() ? attributes(blockName, *newest) : std::nullopt;
     }
+
+    /// the attributes map of that one registration; nothing when the key or the version is not registered
+    [[nodiscard]] std::optional<property_map> attributes(std::string_view blockName, block::Version version) const {
+        const TVersionHandler* entry = versionHandlerFor(blockName, version);
+        return entry == nullptr ? std::nullopt : std::optional<property_map>{entry->attributes};
+    }
+
+    /// the words of the class `status` that one registration declares; nothing when the key or the version is not
+    /// registered
+    [[nodiscard]] std::optional<std::vector<std::string>> status(std::string_view blockName, block::Version version) const {
+        const TVersionHandler* entry = versionHandlerFor(blockName, version);
+        if (entry == nullptr) {
+            return std::nullopt;
+        }
+        const block::AttributesRead read = block::attributesFromMap(entry->attributes, _vocabulary);
+        std::vector<std::string>    words;
+        for (const std::string_view word : read.words(block::LabelClass::Status)) {
+            words.emplace_back(word);
+        }
+        return words;
+    }
+
+    /// core's words and the words of every registration, with their meanings
+    [[nodiscard]] const block::Vocabulary& vocabulary() const noexcept { return _vocabulary; }
 
     [[nodiscard]] std::vector<std::string> keys() const {
         auto view = _blockTypeHandlers | std::views::keys;
@@ -415,6 +461,7 @@ public:
             }
         }
         _abiVersions.insert(anotherRegistry._abiVersions.cbegin(), anotherRegistry._abiVersions.cend());
+        _vocabulary.merge(anotherRegistry._vocabulary);
     }
 };
 
@@ -437,17 +484,15 @@ class SchedulerRegistry : public GeneralRegistry<SchedulerModel, SchedulerWrappe
 template<typename TBlock, meta::fixed_string OverrideName = "">
 [[nodiscard]] BlockRegistration makeBlockRegistration(BlockFactory factory) {
     using namespace vir::literals;
-    constexpr auto           name     = refl::class_name<TBlock>;
-    constexpr auto           longname = refl::type_name<TBlock>;
-    constexpr block::Version version  = block::versionOf<TBlock>();
-    constexpr block::Status  status   = block::statusOf<TBlock>();
+    constexpr auto name     = refl::class_name<TBlock>;
+    constexpr auto longname = refl::type_name<TBlock>;
     if constexpr (OverrideName != "") {
-        return {gr::meta::type_name<TBlock>(), makeRegistryAlias(OverrideName, {}), factory, version, status};
+        return {gr::meta::type_name<TBlock>(), makeRegistryAlias(OverrideName, {}), factory, block::detail::declaredAttributesMap<TBlock>(), block::attributesOf<TBlock>().labels, block::attributesOf<TBlock>().version};
     } else if constexpr (name != longname) {
         constexpr auto tmpl = longname.substring(name.size + 1_cw, longname.size - 2_cw - name.size);
-        return {gr::meta::type_name<TBlock>(), makeRegistryAlias(name, tmpl), factory, version, status};
+        return {gr::meta::type_name<TBlock>(), makeRegistryAlias(name, tmpl), factory, block::detail::declaredAttributesMap<TBlock>(), block::attributesOf<TBlock>().labels, block::attributesOf<TBlock>().version};
     } else {
-        return {gr::meta::type_name<TBlock>(), makeRegistryAlias(name, {}), factory, version, status};
+        return {gr::meta::type_name<TBlock>(), makeRegistryAlias(name, {}), factory, block::detail::declaredAttributesMap<TBlock>(), block::attributesOf<TBlock>().labels, block::attributesOf<TBlock>().version};
     }
 }
 

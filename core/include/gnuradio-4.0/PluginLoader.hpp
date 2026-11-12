@@ -26,6 +26,7 @@
 
 #include "BlockRegistry.hpp"
 
+#include <gnuradio-4.0/BlockAttributes.hpp>
 #include <gnuradio-4.0/DeviceListing.hpp>
 #include <gnuradio-4.0/PluginMetadata.hpp>
 #include <gnuradio-4.0/YamlPmt.hpp>
@@ -135,11 +136,168 @@ inline std::string uriToCacheFilename(std::string_view uri) {
     return std::format("{:016x}", hash);
 }
 
+/**
+ * @brief The role of the block a definition instantiates, from the stream ports its first block entry exports.
+ *
+ * A definition instantiates its first block entry, and that entry's graph lists what the result exports under
+ * `exported_ports`. An exported entry whose direction is `INPUT` is an input and any other direction an output, as
+ * the importer reads them. An entry whose inner port is a message port counts for neither: `registry` creates the
+ * inner block with its default settings, and the port of that name states its kind. An entry that does not resolve
+ * on such an instance counts as a stream port. The role is `block::roleFromPorts()` of the two port kinds, with
+ * `isNotation` for a definition that declares `plane/notation`.
+ */
+[[nodiscard]] inline std::optional<block::Label> definitionRole(const property_map& definition, bool isNotation, const BlockRegistry& registry) {
+    const auto find = []<typename TValue>(const property_map* map, std::string_view key, std::type_identity<TValue>) -> const TValue* {
+        if (map == nullptr) {
+            return nullptr;
+        }
+        const auto it = map->find(key);
+        return it == map->cend() ? nullptr : it->second.get_if<TValue>();
+    };
+    const auto text = [](const property_map* map, std::string_view key) -> std::string_view {
+        if (map == nullptr) {
+            return {};
+        }
+        const auto it = map->find(key);
+        return it == map->cend() ? std::string_view{} : it->second.value_or(std::string_view{});
+    };
+
+    const property_map* firstEntry = nullptr;
+    if (const auto* blocks = find(&definition, "blocks", std::type_identity<Tensor<pmt::Value>>{}); blocks != nullptr) {
+        for (const pmt::Value& entry : *blocks) {
+            if (firstEntry = entry.get_if<property_map>(); firstEntry != nullptr) {
+                break;
+            }
+        }
+    }
+    const property_map*       graph       = find(firstEntry, "graph", std::type_identity<property_map>{});
+    const Tensor<pmt::Value>* innerBlocks = find(graph, "blocks", std::type_identity<Tensor<pmt::Value>>{});
+
+    // an exported entry names its inner block by `unique_name`, or by `name` in a hand-written file
+    const auto innerTypeOf = [&](std::string_view innerName) -> std::string_view {
+        if (innerBlocks == nullptr) {
+            return {};
+        }
+        for (const pmt::Value& entry : *innerBlocks) {
+            const auto* inner = entry.get_if<property_map>();
+            if (text(inner, "unique_name") == innerName || text(find(inner, "parameters", std::type_identity<property_map>{}), "name") == innerName) {
+                return text(inner, "id");
+            }
+        }
+        return {};
+    };
+    std::map<std::string_view, std::unique_ptr<BlockModel>, std::less<>> created;
+    const auto                                                           isMessagePort = [&](std::string_view innerName, bool isInput, std::string_view portName) {
+        if (innerName.empty() || portName.empty()) {
+            return false;
+        }
+        auto [it, isNew] = created.try_emplace(innerName);
+        if (isNew) {
+            it->second = registry.create(innerTypeOf(innerName), property_map{});
+        }
+        if (it->second == nullptr) {
+            return false;
+        }
+        const std::expected<DynamicPort*, Error> port = isInput ? it->second->dynamicInputPort(portName) : it->second->dynamicOutputPort(portName);
+        return port.has_value() && !port::isStream((*port)->portMaskInfo());
+    };
+
+    bool hasInputs  = false;
+    bool hasOutputs = false;
+    if (const auto* ports = find(graph, "exported_ports", std::type_identity<Tensor<pmt::Value>>{}); ports != nullptr) {
+        for (const pmt::Value& port : *ports) {
+            const auto* fields = port.get_if<Tensor<pmt::Value>>();
+            if (fields == nullptr || fields->size() != 4UZ) {
+                continue;
+            }
+            const bool isInput = (*fields)[1].value_or(std::string_view{}) == "INPUT";
+            if (isMessagePort((*fields)[0].value_or(std::string_view{}), isInput, (*fields)[2].value_or(std::string_view{}))) {
+                continue;
+            }
+            hasInputs  = hasInputs || isInput;
+            hasOutputs = hasOutputs || !isInput;
+        }
+    }
+    return block::roleFromPorts(hasInputs, hasOutputs, isNotation);
+}
+
+/**
+ * @brief The attributes map a definition declares under `definition_metadata.attributes`, with the role its ports read.
+ *
+ * The map is empty when the definition has no `attributes` key or when that key's value is not a map. A map value
+ * reads as `block::attributesFromMap()` reads it, and the role is that of `definitionRole()`. A definition carries one
+ * revision, so the map states `block::kDefaultVersion`. The loader adds one line to `rejected` for each entry the
+ * reader rejects, for an `attributes` value that is not a map and for a `version` other than `kDefaultVersion`.
+ */
+[[nodiscard]] inline property_map definitionAttributes(const property_map& definition, const property_map& definitionMetadata, const BlockRegistry& registry, std::vector<std::string>& rejected) {
+    const auto declaredIt = definitionMetadata.find("attributes");
+    if (declaredIt == definitionMetadata.cend()) {
+        return {};
+    }
+    const auto* declared = declaredIt->second.get_if<property_map>();
+    if (declared == nullptr) {
+        rejected.push_back(std::format("attributes: {} is not a map", declaredIt->second));
+        return {};
+    }
+    std::vector<std::string> rejectedEntries;
+    block::AttributesRead    read = block::attributesFromMap(*declared, registry.vocabulary(), rejectedEntries);
+    for (const std::string& line : rejectedEntries) {
+        rejected.push_back(std::format("attribute {}", line));
+    }
+    if (read.version != block::kDefaultVersion) {
+        rejected.push_back(std::format("version: {} is not {}, the one revision a definition carries", read.version, block::kDefaultVersion));
+        read.version = block::kDefaultVersion;
+    }
+    const std::optional<block::Label> role = definitionRole(definition, read.has(block::labels::plane::notation), registry);
+    read.readRole                          = role.has_value() ? std::string(role->word) : std::string{};
+    return block::attributesToMap(read);
+}
+
+/**
+ * @brief The words a definition brings under `definition_metadata.vocabulary`.
+ *
+ * The value is a list of maps, each with `label` (a `class/word`), `meaning` (a string) and `physical` (a bool, false
+ * when absent). The loader adds one line to `rejected` for a value that is not a list, an entry that is not a map and
+ * a `label` that is not a well-formed `class/word`, and skips each.
+ */
+[[nodiscard]] inline block::Vocabulary definitionVocabulary(const property_map& definitionMetadata, std::vector<std::string>& rejected) {
+    block::Vocabulary vocabulary;
+    const auto        declaredIt = definitionMetadata.find("vocabulary");
+    if (declaredIt == definitionMetadata.cend()) {
+        return vocabulary;
+    }
+    const auto* entries = declaredIt->second.get_if<Tensor<pmt::Value>>();
+    if (entries == nullptr) {
+        rejected.push_back(std::format("vocabulary: {} is not a list", declaredIt->second));
+        return vocabulary;
+    }
+    for (const pmt::Value& value : *entries) {
+        const auto* entry = value.get_if<property_map>();
+        if (entry == nullptr) {
+            rejected.push_back(std::format("vocabulary: {} is not a map of label, meaning and physical", value));
+            continue;
+        }
+        const auto             labelIt = entry->find("label");
+        const std::string_view text    = labelIt == entry->cend() ? std::string_view{} : labelIt->second.value_or(std::string_view{});
+        const auto             parsed  = block::parseLabel(text);
+        if (!parsed.has_value()) {
+            rejected.push_back(std::format("vocabulary: {}", parsed.error()));
+            continue;
+        }
+        const auto meaningIt  = entry->find("meaning");
+        const auto physicalIt = entry->find("physical");
+        vocabulary.add(parsed->first, parsed->second, meaningIt == entry->cend() ? std::string_view{} : meaningIt->second.value_or(std::string_view{}), physicalIt != entry->cend() && physicalIt->second.value_or(false));
+    }
+    return vocabulary;
+}
+
 struct YamlDefinitionsLoader {
     struct Definition {
         gr::property_map   definition;
         gr_plugin_metadata metadata;
-        std::string        uri{}; ///< the file the definition was read from
+        gr::property_map   attributes{}; ///< see definitionAttributes()
+        block::Vocabulary  vocabulary{}; ///< see definitionVocabulary()
+        std::string        uri{};        ///< the file the definition was read from
     };
 
     /// the data cache directory in use, as dataCacheDirectory() chooses it; empty when caching is off
@@ -156,9 +314,9 @@ struct YamlDefinitionsLoader {
 
     [[nodiscard]] std::size_t nSkippedAssets() const noexcept { return _nSkippedAssets; }
 
-    explicit YamlDefinitionsLoader(std::span<const std::string> uris) { loadBlockDefinitions(uris); }
+    explicit YamlDefinitionsLoader(std::span<const std::string> uris, const BlockRegistry& registry) { loadBlockDefinitions(uris, registry); }
 
-    void loadBlockDefinitions(std::span<const std::string> uris) {
+    void loadBlockDefinitions(std::span<const std::string> uris, const BlockRegistry& registry) {
         // the directory is chosen and made on first use, so a run that reaches no remote asset makes none and
         // says nothing about a cache it never needed
         std::filesystem::path cacheDir;
@@ -279,10 +437,18 @@ struct YamlDefinitionsLoader {
                     continue;
                 }
 
+                // a rejected attribute is reported on stderr, and the definition registers regardless
+                std::vector<std::string> rejected;
+                gr::property_map         attributes = definitionAttributes(*blockMap, meta, registry, rejected);
+                block::Vocabulary        vocabulary = definitionVocabulary(meta, rejected);
+                for (const std::string& line : rejected) {
+                    std::println(stderr, "warning: block definition {} ({}): {}", metadata.block_type, blockUri, line);
+                }
+
                 // the first definition of a block type holds it, and a later one is only listed as offered
                 _offeredDefinitions.emplace_back(metadata.block_type, blockUri);
                 auto blockType = metadata.block_type;
-                _definitionForBlockName.try_emplace(std::move(blockType), Definition{std::move(*blockMap), std::move(metadata), blockUri});
+                _definitionForBlockName.try_emplace(std::move(blockType), Definition{std::move(*blockMap), std::move(metadata), std::move(attributes), std::move(vocabulary), blockUri});
             }
         }
     }
@@ -291,6 +457,28 @@ struct YamlDefinitionsLoader {
 
     std::optional<Definition> definitionForBlockName(std::string_view name) const { //
         return detail::optionalMapAt<std::optional<Definition>>(_definitionForBlockName, name, std::nullopt);
+    }
+
+    /// the attributes map of the definition registered as `name`, empty when it declares none; nothing when no
+    /// definition carries the name
+    [[nodiscard]] std::optional<property_map> attributesForBlockName(std::string_view name) const {
+        const auto it = _definitionForBlockName.find(std::string(name));
+        return it == _definitionForBlockName.cend() ? std::nullopt : std::optional<property_map>{it->second.attributes};
+    }
+
+    /// the attributes map of `version` of the definition registered as `name`, which holds `block::kDefaultVersion`
+    /// alone
+    [[nodiscard]] std::optional<property_map> attributesForBlockName(std::string_view name, block::Version version) const { //
+        return version == block::kDefaultVersion ? attributesForBlockName(name) : std::nullopt;
+    }
+
+    /// the words every definition brings
+    [[nodiscard]] block::Vocabulary vocabulary() const {
+        block::Vocabulary merged;
+        for (const auto& entry : _definitionForBlockName) {
+            merged.merge(entry.second.vocabulary);
+        }
+        return merged;
     }
 };
 
@@ -788,7 +976,7 @@ private:
     }
 
 public:
-    PluginLoader(BlockRegistry& registry, SchedulerRegistry& scheduler_registry, std::span<const std::string> paths) : _yamlRegistry(paths), _registry(&registry), _schedulerRegistry(&scheduler_registry) {
+    PluginLoader(BlockRegistry& registry, SchedulerRegistry& scheduler_registry, std::span<const std::string> paths) : _yamlRegistry(paths, registry), _registry(&registry), _schedulerRegistry(&scheduler_registry) {
         for (const auto& pathStr : paths) {
             const std::filesystem::path directory(pathStr);
             if (!std::filesystem::is_directory(directory)) {
@@ -998,6 +1186,51 @@ public:
         return known;
     }
 
+    /**
+     * @brief The attributes map of the newest version of `name`.
+     *
+     * The holder of the newest version the registry or a plugin holds answers, and a YAML definition answers for a
+     * name neither holds. The map is empty for a block that declares no attributes; nothing answers for a name none of
+     * them holds.
+     */
+    [[nodiscard]] std::optional<property_map> blockAttributes(std::string_view name) const {
+        if (const std::optional<block::Version> newest = newestVersion(name); newest.has_value()) {
+            return blockAttributes(name, *newest);
+        }
+        return _yamlRegistry.attributesForBlockName(name);
+    }
+
+    /// the attributes map of that one version of `name`, from the registry or the plugin holding that version; a YAML
+    /// definition answers only for a name neither holds, as instantiatePinnedOrError() refuses a version they lack
+    [[nodiscard]] std::optional<property_map> blockAttributes(std::string_view name, block::Version version) const {
+        if (_registry->factoryFor(name, version) != nullptr) {
+            return _registry->attributes(name, version);
+        }
+        if (const gr_plugin_base* plugin = pluginFor(name, version); plugin != nullptr) {
+            return plugin->blockAttributes(name, version);
+        }
+        if (_registry->contains(name) || _pluginForBlockName.contains(name)) {
+            return std::nullopt;
+        }
+        return _yamlRegistry.attributesForBlockName(name, version);
+    }
+
+    /**
+     * @brief The words of every block the loader can reach, with their meanings.
+     *
+     * The registry's vocabulary, each loaded plugin's `blockVocabulary()` and each YAML definition's words, merged:
+     * a word with several meanings keeps each, and a word physical in any source is physical.
+     */
+    [[nodiscard]] block::Vocabulary vocabulary() const {
+        block::Vocabulary merged = _registry->vocabulary();
+        for (const PluginHandler& handler : _pluginHandlers) {
+            std::vector<std::string> discarded;
+            merged.merge(block::vocabularyFromMap(handler->blockVocabulary(), discarded));
+        }
+        merged.merge(_yamlRegistry.vocabulary());
+        return merged;
+    }
+
     /// the one version named, from the registry or from the plugin holding that version; the instance records the pin
     std::shared_ptr<gr::BlockModel> instantiatePinned(std::string_view name, block::Version version, const property_map& params = property_map{}) {
         if (auto result = _registry->create(name, version, params)) {
@@ -1080,7 +1313,7 @@ private:
     std::unordered_map<std::string, std::string> _failedPlugins;
 
 public:
-    PluginLoader(BlockRegistry& registry, SchedulerRegistry& scheduler_registry, std::span<const std::string> paths) : _yamlRegistry(paths), _registry(&registry), _schedulerRegistry(&scheduler_registry) {}
+    PluginLoader(BlockRegistry& registry, SchedulerRegistry& scheduler_registry, std::span<const std::string> paths) : _yamlRegistry(paths, registry), _registry(&registry), _schedulerRegistry(&scheduler_registry) {}
 
     BlockRegistry&     registry() { return *_registry; }
     SchedulerRegistry& schedulerRegistry() { return *_schedulerRegistry; }
@@ -1113,6 +1346,24 @@ public:
 
     /// see the non-WASM PluginLoader::blockVersions
     [[nodiscard]] std::vector<block::Version> blockVersions(std::string_view name) const { return _registry->versions(name); }
+
+    /// see the non-WASM PluginLoader::blockAttributes; the registry answers, then a YAML definition
+    [[nodiscard]] std::optional<property_map> blockAttributes(std::string_view name) const {
+        std::optional<property_map> known = _registry->attributes(name);
+        return known.has_value() ? known : _yamlRegistry.attributesForBlockName(name);
+    }
+
+    /// see the non-WASM PluginLoader::blockAttributes
+    [[nodiscard]] std::optional<property_map> blockAttributes(std::string_view name, block::Version version) const { //
+        return _registry->contains(name) ? _registry->attributes(name, version) : _yamlRegistry.attributesForBlockName(name, version);
+    }
+
+    /// see the non-WASM PluginLoader::vocabulary; the registry's words and each YAML definition's
+    [[nodiscard]] block::Vocabulary vocabulary() const {
+        block::Vocabulary merged = _registry->vocabulary();
+        merged.merge(_yamlRegistry.vocabulary());
+        return merged;
+    }
 
     /// see the non-WASM PluginLoader::instantiatePinned
     std::shared_ptr<gr::BlockModel> instantiatePinned(std::string_view name, block::Version version, const property_map& params = {}) { return _registry->create(name, version, params); }

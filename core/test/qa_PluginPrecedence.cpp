@@ -118,7 +118,9 @@ const boost::ut::suite<"PluginPrecedence"> pluginPrecedenceTests = [] {
         expect(fatal(older != nullptr));
         expect(eq(std::string(older->typeName()), std::string("precedence::First"))) << "the plugin loaded second holds version 1";
 
-        expect(eq(newest->version(), block::Version{2U})) << "the newest version answers";
+        const std::optional<property_map> attributes = loader.blockAttributes(kPluginKey);
+        expect(fatal(attributes.has_value()));
+        expect(eq(block::attributesFromMap(*attributes).version, block::Version{2U})) << "the newest version's map answers";
     };
 
     "a plugin that offers a key the program holds at that version is refused, and its other version coexists"_test = [] {

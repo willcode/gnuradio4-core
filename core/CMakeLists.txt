@@ -53,7 +53,8 @@ target_link_libraries(
 # gnuradio-blocklib-core holds the global block, scheduler and device listing registries. PluginLoader.cpp in the core
 # archive reads them, so a program that builds a gr::Graph needs the library. The library names no core library, so the
 # link line of a consumer places it after the archive that calls it. GNU ld with --as-needed keeps a shared library only
-# when an earlier object uses it.
+# when an earlier object uses it. The registry copies the attributes map of a registration, so the library compiles the
+# `gr::pmt::Value` definitions for that copy.
 if(EMSCRIPTEN)
   add_library(gnuradio-shared-state STATIC src/SharedState.cpp src/DynamicPort.cpp src/Exception.cpp)
 else()
@@ -69,9 +70,9 @@ if(WIN32)
 endif()
 
 if(EMSCRIPTEN)
-  add_library(gnuradio-blocklib-core STATIC src/BlockRegistry.cpp)
+  add_library(gnuradio-blocklib-core STATIC src/BlockRegistry.cpp src/Value.cpp)
 else()
-  add_library(gnuradio-blocklib-core SHARED src/BlockRegistry.cpp)
+  add_library(gnuradio-blocklib-core SHARED src/BlockRegistry.cpp src/Value.cpp)
 endif()
 add_library(gnuradio4::gnuradio-blocklib-core ALIAS gnuradio-blocklib-core)
 message(INFO "PATH include " $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/>)

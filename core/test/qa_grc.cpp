@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <source_location>
 #include <string>
 #include <string_view>
@@ -195,8 +196,7 @@ struct ConstructionRecorder : Block<ConstructionRecorder> {
 
 /// the older revision of a block registered twice, so a file can pin one of the two
 struct GainV1 : Block<GainV1> {
-    static constexpr gr::block::Status  status{.deprecated = true};
-    static constexpr gr::block::Version version = 1U;
+    static constexpr auto attributes = gr::block::describe(1U, gr::block::labels::status::deprecated);
 
     PortIn<float>  in;
     PortOut<float> out;
@@ -209,7 +209,7 @@ struct GainV1 : Block<GainV1> {
 };
 
 struct GainV2 : Block<GainV2> {
-    static constexpr gr::block::Version version = 2U;
+    static constexpr auto attributes = gr::block::describe(2U);
 
     PortIn<float>  in;
     PortOut<float> out;
@@ -221,10 +221,38 @@ struct GainV2 : Block<GainV2> {
     [[nodiscard]] constexpr float processOne(float value) const noexcept { return value; }
 };
 
+/// a source with a declared message input, so a definition can export a message port beside a stream port
+struct ControlledSource : Block<ControlledSource> {
+    MsgPortIn      command;
+    PortOut<float> out;
+
+    GR_MAKE_REFLECTABLE(ControlledSource, command, out);
+
+    explicit ControlledSource(property_map init = {}) : Block<ControlledSource>(std::move(init)) {}
+
+    [[nodiscard]] constexpr float processOne() const noexcept { return 0.0f; }
+};
+
+/// an antenna drawn in the graph: no port, and a work() that answers DONE on its first call
+struct Antenna : Block<Antenna> {
+    static constexpr auto attributes = gr::block::describe(1U, gr::block::labels::plane::notation);
+
+    struct Settings {
+        Annotated<std::string, Doc<"the block the antenna feeds">> feeds;
+
+        GR_MAKE_REFLECTABLE(Settings, feeds);
+    } settings;
+
+    GR_MAKE_REFLECTABLE(Antenna, settings);
+
+    [[nodiscard]] constexpr work::Status processBulk() const noexcept { return work::Status::DONE; }
+};
+
 /// two revisions of one alias, each also its own type-name key
 template<typename TBlock>
 inline bool insertGainVersion(BlockRegistry& registry) {
-    return registry.insert(gr::meta::type_name<TBlock>(), "qa::Gain", [](property_map params) -> std::unique_ptr<BlockModel> { return std::make_unique<BlockWrapper<TBlock>>(std::move(params)); }, block::versionOf<TBlock>(), block::statusOf<TBlock>());
+    const BlockRegistration declared = makeBlockRegistration<TBlock>(+[](property_map params) -> std::unique_ptr<BlockModel> { return std::make_unique<BlockWrapper<TBlock>>(std::move(params)); });
+    return registry.insert(gr::meta::type_name<TBlock>(), "qa::Gain", declared.factory, declared.attributes, declared.labels);
 }
 inline void registerTestBlocks() {
     static const bool registered = [] {
@@ -232,7 +260,7 @@ inline void registerTestBlocks() {
         return registry.insert<RampSource>("=qa::RampSource") && registry.insert<Scale>("=qa::Scale")                  //
                && registry.insert<SumInputs>("=qa::SumInputs") && registry.insert<RecordingSink>("=qa::RecordingSink") //
                && registry.insert<ConstructionRecorder>("=qa::ConstructionRecorder")                                   //
-               && insertGainVersion<GainV1>(registry) && insertGainVersion<GainV2>(registry);
+               && insertGainVersion<GainV1>(registry) && insertGainVersion<GainV2>(registry) && registry.insert<Antenna>("=qa::Antenna");
     }();
     expect(registered) << "the test blocks must reach the global registry";
 }
@@ -295,6 +323,19 @@ inline gr::property_map canonicalGrc(PluginLoader& loader, const gr::Graph& grap
     auto parsed = pmt::yaml::deserialize(text);
     boost::ut::expect(parsed.has_value()) << "a dump this writer produced must parse";
     return parsed.value_or(gr::property_map{});
+}
+
+/// the `version` key of the first block entry in a saved graph, or nothing when that entry carries none
+[[nodiscard]] inline std::optional<gr::pmt::Value> savedBlockVersion(std::string_view dump) {
+    const auto parsed = gr::pmt::yaml::deserialize(dump);
+    boost::ut::expect(boost::ut::fatal(parsed.has_value())) << "a dump this writer produced must parse";
+    const auto  blocks = parsed->find("blocks");
+    const auto* list   = blocks == parsed->cend() ? nullptr : blocks->second.get_if<gr::Tensor<gr::pmt::Value>>();
+    boost::ut::expect(boost::ut::fatal(list != nullptr && list->begin() != list->end())) << "the dump lists its block";
+    const auto* entry = list->begin()->get_if<gr::property_map>();
+    boost::ut::expect(boost::ut::fatal(entry != nullptr)) << "a block entry is a map";
+    const auto version = entry->find("version");
+    return version == entry->cend() ? std::nullopt : std::optional<gr::pmt::Value>{version->second};
 }
 
 /// the graph, saved, loaded and saved again -- so the second document is what the reader made of the first
@@ -424,6 +465,70 @@ inline std::string refusalOf(const std::function<void()>& call) {
         return refusal.message;
     }
     return {};
+}
+
+/// a loader over its own registry, which holds the interior blocks of the attribute definitions and `qa::Gain` at
+/// version 2 alone
+inline gr::PluginLoader attributesLoader(const std::vector<std::string>& roots) {
+    static BlockRegistry     registry;
+    static SchedulerRegistry schedulers;
+    static const bool        registered = registry.insert<SumInputs>("=qa::SumInputs") && registry.insert<ControlledSource>("=qa::ControlledSource") && registry.insert<GainV2>("=qa::Gain");
+    boost::ut::expect(registered) << "the interior blocks must reach the attributes loader's registry";
+    return PluginLoader(registry, schedulers, roots);
+}
+
+/**
+ * A definitions root whose definitions declare attributes under `definition_metadata`.
+ *
+ * `qa::RadioSource` exports one output and `qa::RadioSink` two inputs, so their ports read source and sink, the roles
+ * they declare; `qa::RadioSource` brings the word `family/example` with its meaning. `qa::ControlledRadio` exports a
+ * message input and a stream output. `qa::BadWord` lists a label under no class, one under a class outside the eight
+ * and a malformed word beside an unknown word of a known class, `qa::Revised` states a second revision, `qa::NotAMap` an `attributes` value that is not a map, and
+ * `qa::Plain` nothing. `qa::BadVocabulary` lists a vocabulary entry that is not a map and one with a malformed `label`
+ * beside a well-formed one, and `qa::VocabularyNotAList` a `vocabulary` value that is not a list. `qa::Gain` is a key
+ * the loader's registry holds at version 2.
+ */
+struct AttributesAssetRoot {
+    std::filesystem::path path = std::filesystem::temp_directory_path() / "gr4_qa_grc_attributes";
+
+    AttributesAssetRoot() {
+        std::filesystem::remove_all(path);
+        std::filesystem::create_directories(path);
+        std::ofstream index(path / "index.yaml");
+        index << "assets:\n";
+        const auto write = [this, &index](std::string_view file, std::string_view blockType, std::string_view attributes, std::string_view exportedPorts, std::string_view innerType = "qa::SumInputs") {
+            index << std::format("  - file: {}\n    created: \"2024-01-01-00:00:00\"\n    modified: \"2024-01-15-10:00:00\"\n    block_type: {}\n", file, blockType);
+            std::ofstream asset(path / file);
+            asset << std::format("definition_metadata:\n  block_type: {}\n{}blocks:\n  - id: SUBGRAPH\n    parameters:\n      name: composite\n    graph:\n      blocks:\n        - id: \"{}\"\n          parameters:\n            name: inner\n      exported_ports:\n{}", blockType, attributes, innerType, exportedPorts);
+        };
+        constexpr std::string_view kOutput = "        - [inner, OUTPUT, out, out]\n";
+        write("radio_source.yaml", "qa::RadioSource", "  attributes: {labels: [family/example, role/source, holds/device, ingests/rf, status/experimental]}\n  vocabulary:\n    - {label: family/example, meaning: \"Example radios of the definition suite.\"}\n", kOutput);
+        write("radio_sink.yaml", "qa::RadioSink", "  attributes: {labels: [family/example, role/sink, holds/device, emits/rf]}\n", "        - [inner, INPUT, \"in#0\", in0]\n        - [inner, INPUT, \"in#1\", in1]\n");
+        write("controlled_radio.yaml", "qa::ControlledRadio", "  attributes: {labels: [family/example, holds/device]}\n", "        - [inner, INPUT, command, command]\n" + std::string(kOutput), "qa::ControlledSource");
+        write("bad_word.yaml", "qa::BadWord", "  attributes: {labels: [family/example, radio, shade/red, emits/RF, emits/tachyon]}\n", kOutput);
+        write("revised.yaml", "qa::Revised", "  attributes: {version: 2, labels: [holds/storage]}\n", kOutput);
+        write("not_a_map.yaml", "qa::NotAMap", "  attributes: 3\n", kOutput);
+        write("gain.yaml", "qa::Gain", "  attributes: {labels: [family/shadow]}\n", kOutput);
+        write("plain.yaml", "qa::Plain", "", kOutput);
+        write("bad_vocabulary.yaml", "qa::BadVocabulary", "  attributes: {labels: [holds/bus]}\n  vocabulary:\n    - 3\n    - {label: rf, meaning: \"A word under no class.\"}\n    - {label: holds/bus, meaning: \"A bus the definition suite names.\"}\n", kOutput);
+        write("vocabulary_not_a_list.yaml", "qa::VocabularyNotAList", "  vocabulary: 3\n", kOutput);
+    }
+
+    AttributesAssetRoot(const AttributesAssetRoot&)            = delete;
+    AttributesAssetRoot& operator=(const AttributesAssetRoot&) = delete;
+
+    ~AttributesAssetRoot() { std::filesystem::remove_all(path); }
+};
+
+/// whether `ports` holds a stream port, alone or inside a collection
+[[nodiscard]] inline bool holdsStreamPort(const BlockModel::DynamicPorts& ports) {
+    const auto isStream = [](const DynamicPort& port) { return port::isStream(port.portMaskInfo()); };
+    return std::ranges::any_of(ports, [&isStream](const BlockModel::DynamicPortOrCollection& portOrCollection) {
+        if (const auto* port = std::get_if<DynamicPort>(&portOrCollection); port != nullptr) {
+            return isStream(*port);
+        }
+        return std::ranges::any_of(std::get<BlockModel::NamedPortCollection>(portOrCollection).ports, isStream);
+    });
 }
 
 inline std::size_t countCategory(const gr::Graph& graph, block::Category category) {
@@ -865,18 +970,20 @@ connections:
         expect(fatal(eq(newest->blocks().size(), 1UZ)));
         expect(eq(newest->blocks().front()->version(), gr::block::Version{2U}));
         expect(!newest->blocks().front()->pinnedVersion().has_value());
-        expect(!gr::saveGrc(loader, *newest).contains("version:")) << "a graph that pinned nothing keeps taking the newest";
+        expect(!savedBlockVersion(gr::saveGrc(loader, *newest)).has_value()) << "a graph that pinned nothing keeps taking the newest";
 
         const auto loaded = gr::loadGrc(loader, "blocks:\n  - id: qa::Gain\n    version: 1\n    parameters:\n      name: gain\n");
         expect(eq(loaded->blocks().size(), 1UZ));
         const std::shared_ptr<BlockModel>& block = loaded->blocks().front();
         expect(eq(block->version(), gr::block::Version{1U}));
         expect(block->pinnedVersion() == std::optional<gr::block::Version>{1U});
-        expect(block->status().deprecated) << "reported, and nothing refused it";
-        expect(block->metaInformation().at("Version").value_or(gr::Size_t{}) == gr::Size_t{1});
+        expect(block->status() == std::vector<std::string>{"deprecated"}) << "reported, and nothing refused it";
+        const auto* declared = block->metaInformation().at(std::pmr::string(gr::block::kAttributesMetaKey)).get_if<property_map>();
+        expect(declared != nullptr && gr::block::attributesFromMap(*declared).version == gr::block::Version{1U});
 
-        const std::string dump = gr::saveGrc(loader, *loaded);
-        expect(dump.contains("version: !!uint32 1")) << dump;
+        const std::string               dump         = gr::saveGrc(loader, *loaded);
+        const std::optional<pmt::Value> savedVersion = savedBlockVersion(dump);
+        expect(savedVersion.has_value() && savedVersion->value_or(gr::block::Version{}) == gr::block::Version{1U}) << dump;
         const auto reloaded = gr::loadGrc(loader, dump);
         expect(eq(reloaded->blocks().size(), 1UZ));
         expect(reloaded->blocks().front()->pinnedVersion() == std::optional<gr::block::Version>{1U});
@@ -891,6 +998,161 @@ connections:
             }
             expect(refused) << version;
         }
+    };
+
+    "an instance's Attributes entry is its type's, whatever the file's meta_information says"_test = [] {
+        registerTestBlocks();
+        PluginLoader& loader = gr::globalPluginLoader();
+
+        const auto undeclared = gr::loadGrc(loader, "blocks:\n  - id: qa::Scale\n    parameters:\n      name: scale\n    meta_information:\n      note: kept\n      Attributes: {version: 7, labels: [status/deprecated]}\n");
+        expect(fatal(eq(undeclared->blocks().size(), 1UZ)));
+        const std::shared_ptr<BlockModel>& scale = undeclared->blocks().front();
+        expect(scale->metaInformation().contains(std::string_view("note"))) << "the file's other meta_information is restored";
+        expect(!scale->metaInformation().contains(gr::block::kAttributesMetaKey)) << "a type that declares nothing carries no Attributes entry";
+        expect(eq(scale->version(), gr::block::kDefaultVersion));
+        expect(scale->status().empty());
+
+        const auto declared = gr::loadGrc(loader, "blocks:\n  - id: qa::Gain\n    parameters:\n      name: gain\n    meta_information:\n      Attributes: {version: 1, labels: [holds/device, status/deprecated]}\n");
+        expect(fatal(eq(declared->blocks().size(), 1UZ)));
+        const std::shared_ptr<BlockModel>& gain = declared->blocks().front();
+        expect(eq(gain->version(), gr::block::Version{2U})) << "the newest registered type answers its own declaration";
+        expect(gain->status().empty());
+        const auto* entry = gain->metaInformation().at(std::pmr::string(gr::block::kAttributesMetaKey)).get_if<property_map>();
+        expect(entry != nullptr && *entry == gr::block::detail::declaredAttributesMap<GainV2>());
+    };
+
+    "a block entry that pins a version its definition lacks is refused"_test = [] {
+        const AttributesAssetRoot assets;
+        PluginLoader              loader = attributesLoader({assets.path.string()});
+
+        bool refused = false;
+        try {
+            std::ignore = gr::loadGrc(loader, "blocks:\n  - id: qa::RadioSource\n    version: 2\n    parameters:\n      name: source\n");
+        } catch (const gr::exception&) {
+            refused = true;
+        }
+        expect(refused) << "a definition holds one version";
+
+        const auto loaded = gr::loadGrc(loader, std::format("blocks:\n  - id: qa::RadioSource\n    version: {}\n    parameters:\n      name: source\n", gr::block::kDefaultVersion));
+        expect(eq(loaded->blocks().size(), 1UZ)) << "the definition's own version builds it";
+    };
+
+    "a definition's attributes are its declared labels and the role its exported ports read"_test = [] {
+        const AttributesAssetRoot assets;
+        PluginLoader              loader = attributesLoader({assets.path.string()});
+        expect(eq(loader.nSkippedAssets(), 0UZ)) << "no definition is skipped for an attribute";
+
+        const property_map sourceExpected{{"version", gr::block::Version{1U}}, {"labels", std::vector<std::string>{"family/example", "role/source", "holds/device", "ingests/rf", "status/experimental"}}, {"role", std::string("source")}};
+        const property_map sinkExpected{{"version", gr::block::Version{1U}}, {"labels", std::vector<std::string>{"family/example", "role/sink", "holds/device", "emits/rf"}}, {"role", std::string("sink")}};
+
+        const std::optional<property_map> source = loader.blockAttributes("qa::RadioSource");
+        expect(fatal(source.has_value()));
+        expect(*source == sourceExpected) << "the declared labels and the role the exported output reads";
+
+        const std::optional<property_map> sink = loader.blockAttributes("qa::RadioSink");
+        expect(fatal(sink.has_value()));
+        expect(*sink == sinkExpected) << "exported inputs alone read sink";
+
+        expect(loader.blockAttributes("qa::RadioSource", gr::block::kDefaultVersion) == source) << "a definition carries version 1";
+        expect(!loader.blockAttributes("qa::RadioSource", 2U).has_value()) << "and no other";
+
+        const std::optional<property_map> plain = loader.blockAttributes("qa::Plain");
+        expect(plain.has_value() && plain->empty()) << "a definition that declares nothing answers an empty map";
+        expect(!loader.blockAttributes("qa::Absent").has_value()) << "nothing for a name nobody holds";
+
+        const gr::block::Vocabulary vocabulary = loader.vocabulary();
+        const auto*                 family     = vocabulary.find(gr::block::LabelClass::Family, "example");
+        expect(fatal(family != nullptr)) << "a definition's vocabulary joins the loader's";
+        expect(family->meanings == std::vector<std::string>{"Example radios of the definition suite."});
+        expect(std::ranges::all_of(gr::block::attributesFromMap(*source, vocabulary).labels, &gr::block::LabelRead::known));
+    };
+
+    "a definition under a key the registry holds answers nothing for a version the registry lacks"_test = [] {
+        const AttributesAssetRoot assets;
+        PluginLoader              loader = attributesLoader({assets.path.string()});
+
+        expect(fatal(loader.definitionForBlockName().contains("qa::Gain"))) << "the definition registers under the key";
+        const property_map& definitionMap = loader.definitionForBlockName().at("qa::Gain").attributes;
+        expect(gr::block::attributesFromMap(definitionMap).has(gr::block::LabelClass::Family, "shadow")) << "the definition declares a map of its own";
+        expect(loader.blockVersions("qa::Gain") == std::vector<gr::block::Version>{2U}) << "the registry holds the key at version 2";
+
+        expect(!loader.blockAttributes("qa::Gain", gr::block::kDefaultVersion).has_value()) << "the registry's answer for its key is final";
+        expect(!loader.instantiatePinnedOrError("qa::Gain", gr::block::kDefaultVersion).has_value()) << "as a create of that pin refuses";
+        const std::optional<property_map> registered = loader.registry().attributes("qa::Gain", 2U);
+        expect(fatal(registered.has_value()));
+        expect(loader.blockAttributes("qa::Gain", 2U) == registered);
+        expect(loader.blockAttributes("qa::Gain") == registered) << "the newest version answers from the registry too";
+        expect(*registered != definitionMap);
+    };
+
+    "a definition's label under no class or with a malformed word, and a malformed vocabulary entry, are skipped"_test = [] {
+        const AttributesAssetRoot assets;
+        PluginLoader              loader = attributesLoader({assets.path.string()});
+
+        expect(loader.definitionForBlockName().contains("qa::BadWord")) << "the definition registers regardless";
+        const std::optional<property_map> bad = loader.blockAttributes("qa::BadWord");
+        expect(fatal(bad.has_value()));
+        const gr::block::AttributesRead badRead = gr::block::attributesFromMap(*bad, loader.vocabulary());
+        const std::vector<std::string>  kept    = badRead.labels | std::views::transform(&gr::block::LabelRead::text) | std::ranges::to<std::vector>();
+        expect(kept == std::vector<std::string>{"family/example", "emits/tachyon"}) << "the well-formed labels stand";
+
+        const std::optional<property_map> revisedMap = loader.blockAttributes("qa::Revised");
+        expect(revisedMap.has_value() && gr::block::attributesFromMap(*revisedMap).version == gr::block::kDefaultVersion) << "a definition carries version 1 whatever it states";
+        expect(revisedMap.has_value() && gr::block::attributesFromMap(*revisedMap).has(gr::block::labels::holds::storage)) << "the labels stand";
+
+        const std::optional<property_map> notAMapMap = loader.blockAttributes("qa::NotAMap");
+        expect(notAMapMap.has_value() && notAMapMap->empty()) << "a value that is not a map answers an empty map";
+
+        expect(loader.definitionForBlockName().contains("qa::BadVocabulary") && loader.definitionForBlockName().contains("qa::VocabularyNotAList")) << "a definition with a malformed vocabulary registers regardless";
+        const gr::block::Vocabulary       vocabulary = loader.vocabulary();
+        const gr::block::VocabularyEntry* bus        = vocabulary.find(gr::block::LabelClass::Holds, "bus");
+        expect(fatal(bus != nullptr)) << "the well-formed vocabulary entry beside the skipped ones stands";
+        expect(bus->meanings == std::vector<std::string>{"A bus the definition suite names."});
+    };
+
+    "a block a definition instantiates carries the definition's attributes, and its stream ports read their role"_test = [] {
+        const AttributesAssetRoot assets;
+        PluginLoader              loader = attributesLoader({assets.path.string()});
+
+        const std::array<std::pair<std::string_view, std::string_view>, 3UZ> expectedRoles{{{"qa::RadioSource", "source"}, {"qa::RadioSink", "sink"}, {"qa::ControlledRadio", "source"}}};
+        for (const auto& [name, role] : expectedRoles) {
+            const std::optional<property_map> declared = loader.blockAttributes(name);
+            expect(fatal(declared.has_value())) << name;
+            const std::shared_ptr<BlockModel> instance = loader.instantiate(name);
+            expect(fatal(instance != nullptr)) << name;
+
+            const auto          entry = instance->metaInformation().find(gr::block::kAttributesMetaKey);
+            const property_map* held  = entry == instance->metaInformation().cend() ? nullptr : entry->second.get_if<property_map>();
+            expect(fatal(held != nullptr)) << name << " carries an Attributes entry";
+            expect(*held == *declared) << name << ": the instance's map is the loader's answer";
+
+            const std::optional<gr::block::Label> fromPorts = gr::block::roleFromPorts(holdsStreamPort(instance->dynamicInputPorts()), holdsStreamPort(instance->dynamicOutputPorts()), false);
+            expect(fatal(fromPorts.has_value())) << name;
+            expect(eq(fromPorts->word, role)) << name << ": the instance's stream ports";
+            expect(eq(gr::block::attributesOf(*instance).readRole, std::string(role))) << name << ": the read role is the ports' role";
+        }
+
+        const std::shared_ptr<BlockModel> plain = loader.instantiate("qa::Plain");
+        expect(fatal(plain != nullptr));
+        expect(!plain->metaInformation().contains(gr::block::kAttributesMetaKey)) << "a definition that declares nothing writes no entry";
+    };
+
+    "a notation block answers DONE at once, and the chain beside it runs to its end"_test = [] {
+        registerTestBlocks();
+        PluginLoader& loader = gr::globalPluginLoader();
+
+        auto chain = gr::loadGrc(loader, "blocks:\n  - id: qa::RampSource\n    parameters: {name: ramp, n_samples: 64}\n  - id: qa::RecordingSink\n    parameters: {name: beside-antenna}\n  - id: qa::Antenna\n    parameters: {name: antenna, feeds: ramp}\nconnections:\n  - [ramp, out, beside-antenna, in]\n");
+        expect(fatal(eq(chain->blocks().size(), 3UZ)));
+        gr::scheduler::Simple<> scheduler;
+        expect(scheduler.exchange(std::move(chain)).has_value());
+        expect(scheduler.runAndWait().has_value());
+        expect(eq(takeCollected("beside-antenna").size(), 64UZ)) << "the notation block leaves the chain to run";
+
+        auto alone = gr::loadGrc(loader, "blocks:\n  - id: qa::Antenna\n    parameters: {name: first}\n  - id: qa::Antenna\n    parameters: {name: second, feeds: first}\n");
+        expect(fatal(eq(alone->blocks().size(), 2UZ)));
+        gr::scheduler::Simple<> notationOnly;
+        expect(notationOnly.exchange(std::move(alone)).has_value());
+        expect(notationOnly.runAndWait().has_value()) << "a graph of notation blocks alone ends";
     };
 
     "a blocks entry that is not a map is passed over"_test = [] {
