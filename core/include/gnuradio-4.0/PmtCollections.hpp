@@ -10,37 +10,6 @@ namespace gr::pmr {
 template<typename T, bool managed>
 struct vector;
 
-#ifdef _LIBCPP_VERSION
-//
-// uninitialized_move in libc++ tries to move from the iterator even if
-// operator* returns a value and not a reference (std::views::transform
-// for example).
-//
-// The __iter_move constructs a value (operator*) and then returns
-// a reference to it, which leads to UB.
-//
-// auto __iter_move = [](auto&& __iter) -> decltype(auto) { return std::move(*__iter); };
-//
-// auto __result = std::__uninitialized_move<_ValueType>(std::move(__ifirst), std::move(__ilast), std::move(__ofirst), std::__always_false(), __iter_move);
-// return std::move(__result.second);
-//
-// The fix applied here removes the UB while preserving move semantics
-// in the case when it is possible.
-//
-template<class InputIterator, class ForwardIterator>
-inline ForwardIterator libcxx_fixed_uninitialized_move(InputIterator ifirst, InputIterator ilast, ForwardIterator ofirst) {
-    using ValueType = typename std::iterator_traits<ForwardIterator>::value_type;
-    if constexpr (std::is_reference_v<ValueType>) {
-        return std::uninitialized_move(ifirst, ilast, ofirst);
-    } else {
-        // If operator* returns a value, construction will be a move
-        // from the returned value, as uninitialized_copy doesn't try
-        // to do anyting smart as std::uninitialized_move does in libc++
-        return std::uninitialized_copy(ifirst, ilast, ofirst);
-    }
-}
-#endif
-
 template<class T>
 struct vector<T, false> { // trivially copyable, no lifetime management
     using iterator       = T*;
@@ -139,11 +108,6 @@ struct vector<T, false> { // trivially copyable, no lifetime management
     [[nodiscard]] constexpr auto operator<=>(const vector& other) const { return std::lexicographical_compare_three_way(begin(), end(), other.begin(), other.end()); }
 };
 
-namespace detail {
-template<class T, class It>
-inline constexpr bool iter_yields_nonconst_T_ref = std::same_as<std::remove_cvref_t<std::iter_reference_t<It>>, T> && !std::is_const_v<std::remove_reference_t<std::iter_reference_t<It>>>;
-}
-
 template<class T>
 struct vector<T, true> { // managed vector
     using iterator       = T*;
@@ -230,17 +194,8 @@ struct vector<T, true> { // managed vector
             _capacity = n;
             _size     = n;
             try {
-                if constexpr (detail::iter_yields_nonconst_T_ref<T, It>) {
-                    if constexpr (std::contiguous_iterator<It> && std::is_trivially_copyable_v<T>) {
-                        std::memcpy(_data, std::to_address(first), n * sizeof(T));
-                    } else {
-
-#ifdef _LIBCPP_VERSION
-                        libcxx_fixed_uninitialized_move(first, last, _data); // only use move for non-integral types where it matters
-#else
-                        std::uninitialized_move(first, last, _data);
-#endif
-                    }
+                if constexpr (std::contiguous_iterator<It> && std::same_as<std::iter_value_t<It>, T> && std::is_trivially_copyable_v<T>) {
+                    std::memcpy(_data, std::to_address(first), n * sizeof(T));
                 } else {
                     std::uninitialized_copy(first, last, _data);
                 }
@@ -254,9 +209,10 @@ struct vector<T, true> { // managed vector
         }
     }
 
+    // copies the elements of an lvalue range or a view, and moves the elements out of an rvalue container
     template<std::ranges::input_range Range>
     requires(!std::same_as<std::remove_cvref_t<Range>, vector>)
-    vector(Range&& r, std::pmr::memory_resource* mr = std::pmr::get_default_resource()) : vector(std::ranges::begin(r), std::ranges::end(r), mr) {}
+    vector(Range&& r, std::pmr::memory_resource* mr = std::pmr::get_default_resource()) : vector(rangeBegin<Range>(r), rangeEnd<Range>(r), mr) {}
 
     vector(std::initializer_list<T> il, std::pmr::memory_resource* mr = std::pmr::get_default_resource()) : vector(il.begin(), il.end(), mr) {}
 
@@ -498,6 +454,27 @@ struct vector<T, true> { // managed vector
     [[nodiscard]] constexpr auto operator<=>(const vector& other) const { return std::lexicographical_compare_three_way(begin(), end(), other.begin(), other.end()); }
 
 private:
+    template<typename Range>
+    static constexpr bool kMovesElements = !std::is_lvalue_reference_v<Range> && !std::ranges::view<std::remove_cvref_t<Range>> && std::ranges::common_range<Range>;
+
+    template<typename Range>
+    static constexpr auto rangeBegin(Range& r) {
+        if constexpr (kMovesElements<Range>) {
+            return std::make_move_iterator(std::ranges::begin(r));
+        } else {
+            return std::ranges::begin(r);
+        }
+    }
+
+    template<typename Range>
+    static constexpr auto rangeEnd(Range& r) {
+        if constexpr (kMovesElements<Range>) {
+            return std::make_move_iterator(std::ranges::end(r));
+        } else {
+            return std::ranges::end(r);
+        }
+    }
+
     static constexpr std::size_t _next_cap(std::size_t cur, std::size_t min_needed) noexcept {
         std::size_t cand = cur ? (cur + (cur >> 1U) + 1U) : 2U;
         return cand < min_needed ? min_needed : cand;
@@ -551,15 +528,7 @@ private:
                     std::memcpy(q, _data, _size * sizeof(T));
                     constructed = _size;
                 } else {
-#if !defined(__clang__) // issue with clang's libc++ std::uninitialized_move as of clang20
                     std::uninitialized_move_n(_data, _size, q);
-#else
-                    if constexpr (detail::iter_yields_nonconst_T_ref<T, decltype(_data)> && !std::is_integral_v<T>) {
-                        std::uninitialized_move_n(_data, _size, q); // only use move for non-integral types where it matters
-                    } else {
-                        std::uninitialized_copy_n(_data, _size, q);
-                    }
-#endif
                     constructed = _size;
                 }
             }

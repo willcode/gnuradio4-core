@@ -790,7 +790,7 @@ struct Binding {
             }
             elements.push_back(std::move(*evaluated));
         }
-        return pmt::Value(Tensor<pmt::Value>(elements.begin(), elements.end()));
+        return pmt::Value(Tensor<pmt::Value>(std::make_move_iterator(elements.begin()), std::make_move_iterator(elements.end())));
     }
     if (!binding.mapEntries.empty()) {
         property_map map = binding.map;

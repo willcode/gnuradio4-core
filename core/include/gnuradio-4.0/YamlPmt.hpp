@@ -1293,7 +1293,7 @@ inline std::expected<pmt::Value, ParseError> parseList(ParseContext& ctx, std::s
         }
         }
     }
-    Tensor<pmt::Value> vec(list.begin(), list.end());
+    Tensor<pmt::Value> vec(std::make_move_iterator(list.begin()), std::make_move_iterator(list.end()));
     if (typeTag.empty()) {
         return pmt::Value(vec);
     }
