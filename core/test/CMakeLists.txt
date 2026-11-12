@@ -46,6 +46,7 @@ set(_CORE_TESTS
     qa_Profiler
     qa_SchedulerDrain
     qa_SchedulerExchange
+    qa_SchedulerRegistration
     qa_SchedulerLifecycle
     qa_SchedulerStartStop
     qa_Settings
@@ -101,6 +102,7 @@ if(NOT GR_ENABLE_BLOCK_REGISTRY)
     _CORE_TESTS
     qa_BlockRegistration
     qa_ErasedRuntime
+    qa_SchedulerRegistration
     qa_SettingsMessages)
 endif()
 
@@ -319,6 +321,19 @@ if(GR_ENABLE_BLOCK_REGISTRY AND INTERNAL_ENABLE_BLOCK_PLUGINS)
 
   # qa_ErasedRuntime loads a graph document and a scheduler through a loader over the test plugin directory
   add_dependencies(qa_ErasedRuntime GoodBasePlugin good_math_plugin)
+
+  # RuntimeGraph::loadPlugins and fromYaml over the test plugins, the block libraries and a directory of skipped names,
+  # through the process's loader and a loader of the test's own
+  add_app_test(qa_RuntimePlugins)
+  add_dependencies(
+    qa_RuntimePlugins
+    GoodBasePlugin
+    good_math_plugin
+    bad_plugin
+    block_library
+    block_library_second
+    precedence_plugin_first
+    precedence_plugin_second)
 
   # PluginLoader::loadDirectories and loadPluginDirectories over the test plugins
   add_app_test(qa_PluginDirectories)

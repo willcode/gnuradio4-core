@@ -17,7 +17,7 @@ add_library(
 # the shipped schedulers, registered under the keys a graph names them by, and the runtime that builds a graph by name;
 # both need a registry to look the names up in
 if(GR_ENABLE_BLOCK_REGISTRY)
-  target_sources(gnuradio-core PRIVATE src/ShippedSchedulers.cpp src/Runtime.cpp)
+  target_sources(gnuradio-core PRIVATE src/ShippedSchedulers.cpp src/SchedulerRegistration.cpp src/Runtime.cpp)
 endif()
 
 add_library(gnuradio4::gnuradio-core ALIAS gnuradio-core)
@@ -124,6 +124,8 @@ else()
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     COMPONENT DEVELOP
     PATTERN "Runtime.hpp"
+    EXCLUDE
+    PATTERN "SchedulerRegistration.hpp"
     EXCLUDE)
 endif()
 

@@ -9,6 +9,7 @@
 #include <gnuradio-4.0/Port.hpp>
 #include <gnuradio-4.0/RecipeInstantiation.hpp>
 #include <gnuradio-4.0/SchedulerModel.hpp>
+#include <gnuradio-4.0/SchedulerRegistration.hpp>
 #include <gnuradio-4.0/Settings.hpp>
 #include <gnuradio-4.0/YamlPmt.hpp>
 
@@ -17,8 +18,10 @@
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <ranges>
@@ -456,8 +459,10 @@ std::vector<std::string> BlockHandle::inputPortNames() const { return _model ? p
 
 std::vector<std::string> BlockHandle::outputPortNames() const { return _model ? portNamesOf(*modelOf(_model), false) : std::vector<std::string>{}; }
 
-RuntimeGraph::RuntimeGraph() : _impl(std::make_unique<Impl>()) {
-    _impl->loader = loaderOrGlobal(nullptr);
+RuntimeGraph::RuntimeGraph() : RuntimeGraph(std::shared_ptr<PluginLoader>{}) {}
+
+RuntimeGraph::RuntimeGraph(std::shared_ptr<PluginLoader> loader) : _impl(std::make_unique<Impl>()) {
+    _impl->loader = loaderOrGlobal(std::move(loader));
     _impl->graph  = std::make_unique<Graph>(*_impl->loader);
     _impl->view   = _impl->graph.get();
 }
@@ -487,7 +492,7 @@ std::expected<BlockHandle, RuntimeError> RuntimeGraph::emplace(std::string_view 
         }
         model = std::move(*built);
         if (!model) {
-            detail::registerShippedSchedulers();
+            std::ignore = gr::registerBuiltinSchedulers();
             if (std::ranges::contains(loader.availableSchedulers(), type)) {
                 return std::unexpected(localError(std::format("'{}' is a scheduler type -- a nested scheduler comes from a graph document through RuntimeGraph::fromYaml()", type), where));
             }
@@ -693,6 +698,10 @@ std::vector<RuntimePort> RuntimeGraph::inputPorts(const BlockHandle& block) cons
 
 std::vector<RuntimePort> RuntimeGraph::outputPorts(const BlockHandle& block) const { return block.valid() ? portsOf(*modelOf(block._model), false) : std::vector<RuntimePort>{}; }
 
+std::expected<RuntimeGraph, RuntimeError> RuntimeGraph::fromYaml(std::string_view document) { return fromYaml(nullptr, document); }
+
+std::expected<RuntimeGraph, RuntimeError> RuntimeGraph::fromYaml(std::string_view document, const std::map<std::string, property_map, std::less<>>& overrides) { return fromYaml(nullptr, document, overrides); }
+
 std::expected<RuntimeGraph, RuntimeError> RuntimeGraph::fromYaml(std::shared_ptr<PluginLoader> loader, std::string_view document, const std::map<std::string, property_map, std::less<>>& overrides) {
     constexpr std::string_view where = "RuntimeGraph::fromYaml";
     try {
@@ -701,7 +710,7 @@ std::expected<RuntimeGraph, RuntimeError> RuntimeGraph::fromYaml(std::shared_ptr
             return std::unexpected(localError(std::format("line {}, column {}: {}", parsed.error().line, parsed.error().column, parsed.error().message), where));
         }
 
-        detail::registerShippedSchedulers(); // a nested scheduler names one of these keys
+        std::ignore  = gr::registerBuiltinSchedulers(); // a nested scheduler names one of these keys
         auto impl    = std::make_unique<Impl>();
         impl->loader = loaderOrGlobal(std::move(loader));
         impl->graph  = std::make_unique<Graph>(*impl->loader);
@@ -725,6 +734,105 @@ std::expected<RuntimeGraph, RuntimeError> RuntimeGraph::fromYaml(std::shared_ptr
     }
 }
 
+std::expected<std::string, RuntimeError> RuntimeGraph::toYaml() const {
+    constexpr std::string_view where = "RuntimeGraph::toYaml";
+    if (!_impl || _impl->view == nullptr) {
+        return std::unexpected(localError("graph handle is empty", where));
+    }
+    try {
+        return gr::saveGrc(*_impl->loader, *_impl->view);
+    } catch (const gr::exception& error) {
+        return std::unexpected(localError(error.message, where));
+    } catch (const gr::Error& error) {
+        return std::unexpected(localError(error.message, where));
+    } catch (const std::exception& error) {
+        return std::unexpected(localError(error.what(), where));
+    } catch (...) {
+        return std::unexpected(localError("the graph-file writer threw an exception of unknown type", where));
+    }
+}
+
+std::vector<std::string> RuntimeGraph::availableBlockTypes(const PluginLoader& loader) {
+    std::vector<std::string> types = loader.availableBlocks();
+    std::ranges::sort(types);
+    types.erase(std::ranges::unique(types).begin(), types.end());
+    return types;
+}
+
+std::vector<std::string> RuntimeGraph::availableBlockTypes() { return availableBlockTypes(gr::globalPluginLoader()); }
+
+std::vector<std::string> RuntimeGraph::availableSchedulerTypes(const PluginLoader& loader) {
+    std::ignore                    = gr::registerBuiltinSchedulers();
+    std::vector<std::string> types = loader.availableSchedulers();
+    std::ranges::sort(types);
+    types.erase(std::ranges::unique(types).begin(), types.end());
+    return types;
+}
+
+std::vector<std::string> RuntimeGraph::availableSchedulerTypes() { return availableSchedulerTypes(gr::globalPluginLoader()); }
+
+std::vector<RuntimePluginDirectory> RuntimeGraph::loadPlugins(std::span<const std::string> directories) { return loadPlugins(gr::globalPluginLoader(), directories); }
+
+std::vector<RuntimePluginDirectory> RuntimeGraph::loadPlugins(PluginLoader& loader, std::span<const std::string> directories) {
+    std::vector<RuntimePluginDirectory> reports;
+    reports.reserve(directories.size());
+    for (const std::string& directory : directories) {
+        RuntimePluginDirectory report{.directory = directory, .plugins = {}, .blockLibraries = {}, .failed = {}, .skipped = {}, .blockTypes = {}, .refused = {}, .error = {}};
+        try {
+            loader.loadDirectories(std::span(std::addressof(directory), 1UZ));
+        } catch (const std::exception& error) {
+            report.error = error.what();
+        } catch (...) {
+            report.error = "the search threw an exception of unknown type";
+        }
+#ifdef INTERNAL_ENABLE_BLOCK_PLUGINS
+        if (const auto unread = loader.failedDirectories().find(directory); report.error.empty() && unread != loader.failedDirectories().end()) {
+            report.error = unread->second;
+        }
+        // the loader names each file by its directory as given, joined to the file name
+        const std::filesystem::path searched = (std::filesystem::path(directory) / "").lexically_normal();
+        const auto                  isHere   = [&searched](std::string_view file) { return (std::filesystem::path(file).parent_path() / "").lexically_normal() == searched; };
+
+        for (const PluginLoader::PluginFile& plugin : loader.pluginFiles()) {
+            if (isHere(plugin.file)) {
+                report.plugins.push_back(plugin.file);
+                std::ranges::copy(plugin.blockTypes, std::back_inserter(report.blockTypes));
+            }
+        }
+        for (const PluginLoader::BlockLibrary& library : loader.blockLibraries()) {
+            if (isHere(library.file)) {
+                report.blockLibraries.push_back({.file = library.file, .nBlockRegistrations = library.nBlockRegistrations});
+                std::ranges::copy(library.blockTypes, std::back_inserter(report.blockTypes));
+            }
+        }
+        for (const auto& [file, reason] : loader.failedPlugins()) {
+            if (isHere(file)) {
+                report.failed.emplace_back(file, reason);
+            }
+        }
+        std::ranges::copy_if(loader.skippedFiles(), std::back_inserter(report.skipped), isHere);
+
+        std::ranges::sort(report.failed);
+        std::ranges::sort(report.blockTypes);
+        report.blockTypes.erase(std::ranges::unique(report.blockTypes).begin(), report.blockTypes.end());
+#endif
+        reports.push_back(std::move(report));
+    }
+#ifdef INTERNAL_ENABLE_BLOCK_PLUGINS
+    // A registration is refused against whatever the whole search holds. The refusals are read once the search is over.
+    for (const RefusedRegistration& refusal : loader.refusedRegistrations()) {
+        const std::filesystem::path offeredIn = (std::filesystem::path(refusal.file).parent_path() / "").lexically_normal();
+        for (RuntimePluginDirectory& report : reports) {
+            if ((std::filesystem::path(report.directory) / "").lexically_normal() == offeredIn) {
+                report.refused.push_back({.key = refusal.key, .version = refusal.version, .file = refusal.file, .holder = refusal.holder});
+                break;
+            }
+        }
+    }
+#endif
+    return reports;
+}
+
 Runtime::Runtime(std::unique_ptr<Impl> impl) noexcept : _impl(std::move(impl)) {}
 
 Runtime::Runtime(Runtime&&) noexcept = default;
@@ -741,7 +849,7 @@ std::expected<Runtime, RuntimeError> Runtime::create(RuntimeGraph&& graph, std::
     if (!graph._impl->graph) {
         return std::unexpected(localError("Runtime::create needs a graph this RuntimeGraph owns, not a view", where));
     }
-    detail::registerShippedSchedulers();
+    std::ignore          = gr::registerBuiltinSchedulers();
     PluginLoader& loader = *graph._impl->loader;
 
     std::shared_ptr<SchedulerModel> scheduler;

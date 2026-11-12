@@ -28,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <typeinfo>
 #include <utility>
 #include <variant>
@@ -37,6 +38,7 @@
 #include <gnuradio-4.0/BlockRegistry.hpp>
 #include <gnuradio-4.0/DeviceListing.hpp>
 #include <gnuradio-4.0/PluginLoader.hpp>
+#include <gnuradio-4.0/SchedulerRegistration.hpp>
 #include <gnuradio-4.0/Settings.hpp>
 #include <gnuradio-4.0/config.hpp>
 #include <gnuradio-4.0/formatter/ValueFormatter.hpp>
@@ -44,7 +46,6 @@
 
 #include "BlockLookup.hpp"
 #include "DocWriter.hpp"
-#include "ShippedSchedulers.hpp"
 
 #ifdef INTERNAL_ENABLE_BLOCK_PLUGINS
 #if defined(_WIN32)
@@ -103,9 +104,9 @@ searched. A directory named twice is searched once.
 gr::blocks::basic::Convert<int16, float32>, or a name without them,
 gr::blocks::basic::Convert or Convert, which selects every instantiation of it.
 
-grinfo registers the schedulers rungraph registers, core's Simple scheduler
-under one key per execution policy, so schedulers lists every key rungraph
---scheduler takes from the same directories.
+grinfo registers the schedulers rungraph takes: core's Simple, BreadthFirst
+and DepthFirst schedulers, under one key per execution policy. schedulers then
+lists every key rungraph --scheduler takes from the same directories.
 
 A block is reported once however many instantiations it has: their type
 parameters are listed together, and a port or a setting is written in terms of
@@ -2394,7 +2395,7 @@ int main(int argc, char** argv) {
     for (const Directory& directory : directories) {
         paths.push_back(directory.path);
     }
-    gr::detail::registerShippedSchedulers();
+    std::ignore = gr::registerBuiltinSchedulers();
     gr::PluginLoader loader(gr::globalBlockRegistry(), gr::globalSchedulerRegistry(), paths);
 
     Context context{.loader = loader, .directories = std::move(directories), .keys = {}, .schedulers = {}, .files = {}, .plugins = {}, .libraryFiles = {}, .program = thisProgramFile(), .totals = {}};

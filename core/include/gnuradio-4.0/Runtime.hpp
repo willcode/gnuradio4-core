@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace gr {
@@ -158,6 +159,31 @@ struct GNURADIO_EXPORT RuntimePort {
     std::size_t maxSamples = 0;
 };
 
+/// What a plugin loader holds from one directory, as `RuntimeGraph::loadPlugins()` reports it.
+struct GNURADIO_EXPORT RuntimePluginDirectory {
+    struct BlockLibrary {
+        std::string file;
+        std::size_t nBlockRegistrations = 0; // block registrations the file added when it loaded
+    };
+
+    /// a registration of one of these files that an earlier registration in the search order holds
+    struct Refused {
+        std::string   key;
+        std::uint32_t version = 1; // the block version the registration states
+        std::string   file;        // the file that offered the registration
+        std::string   holder;      // the file of the registration that holds the key at that version, empty where none is named
+    };
+
+    std::string                                      directory;      // as the caller named it
+    std::vector<std::string>                         plugins;        // the files that loaded as plugins
+    std::vector<BlockLibrary>                        blockLibraries; // the files that offered block registrations without being plugins
+    std::vector<std::pair<std::string, std::string>> failed;         // each file that did not load, with the loader's reason
+    std::vector<std::string>                         skipped;        // the entries named like a shared object that were not opened
+    std::vector<std::string>                         blockTypes;     // the block types these files supplied before any other file, sorted
+    std::vector<Refused>                             refused;        // the registrations of these files that were refused, as the whole search left them
+    std::string                                      error;          // why the directory could not be read, empty when it was read
+};
+
 /**
  * @brief A flow graph built by name, before it runs.
  *
@@ -177,6 +203,10 @@ public:
 
     /// Adopt a caller-built native graph; the runtime retains its plugin loader.
     [[nodiscard]] static RuntimeGraph adopt(std::unique_ptr<Graph> graph, std::shared_ptr<PluginLoader> loader);
+
+    /// An empty graph whose blocks and scheduler come from `loader`, the process's loader when it is null. The graph and
+    /// a Runtime created from it share ownership of the loader.
+    explicit RuntimeGraph(std::shared_ptr<PluginLoader> loader);
 
     ~RuntimeGraph();
     RuntimeGraph(RuntimeGraph&&) noexcept;
@@ -243,6 +273,54 @@ public:
     /// level by its `unique_name` or name. Its values replace those of the block's parameters before the block reads
     /// them. A name no block carries, a name two blocks share and a key a block does not declare are errors.
     [[nodiscard]] static std::expected<RuntimeGraph, RuntimeError> fromYaml(std::shared_ptr<PluginLoader> loader, std::string_view document, const std::map<std::string, property_map, std::less<>>& overrides = {});
+
+    /// `fromYaml` through the process's loader.
+    [[nodiscard]] static std::expected<RuntimeGraph, RuntimeError> fromYaml(std::string_view document);
+
+    /// `fromYaml` through the process's loader, with the caller's settings in place of the document's.
+    [[nodiscard]] static std::expected<RuntimeGraph, RuntimeError> fromYaml(std::string_view document, const std::map<std::string, property_map, std::less<>>& overrides);
+
+    /// Writes the graph as a graph document, as `gr::saveGrc` does, for an owning graph and for a view. Call it only on
+    /// a graph no scheduler is running. For a running graph, the reply to a `Get` on the scheduler's `kGraphGRCEndpoint`
+    /// holds the document under `value`.
+    [[nodiscard]] std::expected<std::string, RuntimeError> toYaml() const;
+
+    /// The block types `loader` can build, sorted.
+    [[nodiscard]] static std::vector<std::string> availableBlockTypes(const PluginLoader& loader);
+
+    /// `availableBlockTypes` of the process's loader, which is built on the first call that uses it.
+    [[nodiscard]] static std::vector<std::string> availableBlockTypes();
+
+    /// The scheduler types `loader` can build, the ones `Runtime::create` takes for a graph over it, sorted. The call
+    /// registers the shipped schedulers into `gr::globalSchedulerRegistry()` first, so the list holds them when `loader`
+    /// reads that registry, and it holds the schedulers of the loader's plugins.
+    [[nodiscard]] static std::vector<std::string> availableSchedulerTypes(const PluginLoader& loader);
+
+    /// `availableSchedulerTypes` of the process's loader, which is built on the first call that uses it.
+    [[nodiscard]] static std::vector<std::string> availableSchedulerTypes();
+
+    /**
+     * @brief Searches each directory with `loader` and reports what the loader holds from each, in the order given.
+     *
+     * The search finds YAML block definitions, plugins and block libraries. A directory the loader searched before, at
+     * its construction or in an earlier call, is not searched again. Its report lists what the first search found. A
+     * directory that does not exist reports nothing. A directory the file system does not let the search read reports
+     * why in `error`. The search goes on with the next one.
+     *
+     * A graph built through the loader takes a block type from the block registry first, then from the plugins, then
+     * from the YAML definitions. The block registry holds the program's own blocks and then the block libraries in the
+     * order they load. The first registration of a key at a version in that search order holds it. Each later one is
+     * listed in `refused` under the directory of the file that offered it, once every directory is searched. A different
+     * version of the key coexists with it. The files of one directory load in the order the file system lists them.
+     *
+     * The loader holds no lock. Call this while no other thread uses the loader. That includes a running scheduler
+     * whose graph came through the loader.
+     */
+    [[nodiscard]] static std::vector<RuntimePluginDirectory> loadPlugins(PluginLoader& loader, std::span<const std::string> directories);
+
+    /// `loadPlugins` with the process's loader, the one `fromYaml()` and `emplace()` use when given none. That loader
+    /// searched the directories of `GNURADIO4_PLUGIN_DIRECTORIES` at its construction.
+    [[nodiscard]] static std::vector<RuntimePluginDirectory> loadPlugins(std::span<const std::string> directories);
 
 private:
     friend class Runtime;

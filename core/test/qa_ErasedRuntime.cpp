@@ -2451,3 +2451,108 @@ const boost::ut::suite<"runtime additions"> runtimeAdditionTests = [] {
         expect(moved->state() == Runtime::State::Stopped);
     };
 };
+
+const boost::ut::suite<"graph documents and type lists"> documentTests = [] {
+    using namespace boost::ut;
+    using namespace gr;
+    using namespace qa_runtime;
+
+    // each block's settings by its name, less the process-unique name no loaded copy can share
+    const auto settingsByName = [](const RuntimeGraph& graph) {
+        std::map<std::string, property_map> settings;
+        for (const BlockHandle& block : graph.blocks()) {
+            property_map values = settings::heldValues(block.get());
+            values.erase(convert_string_domain(std::string("unique_name")));
+            settings.emplace(block.name(), std::move(values));
+        }
+        return settings;
+    };
+
+    "a graph document saved and loaded again runs the same"_test = [settingsByName] {
+        registerTestBlocks();
+        RuntimeGraph original;
+        auto         source = original.emplace("qa::RampSource", "source", {{"n_samples", gr::Size_t{4096U}}});
+        auto         scale  = original.emplace("qa::Scale", "scale", {{"gain", 3.0f}, {"label", std::string("saved")}, {"taps", std::vector<float>{0.5f, 0.25f}}});
+        auto         sink   = original.emplace("qa::RecordingSink", "saved-document");
+        expect(fatal(source.has_value() && scale.has_value() && sink.has_value()));
+        expect(original.connect(*source, "out", *scale, "in").has_value());
+        expect(original.connect(*scale, "out", *sink, "in").has_value());
+
+        const auto saved = original.toYaml();
+        expect(fatal(saved.has_value())) << messageOf(saved);
+        auto loaded = RuntimeGraph::fromYaml(*saved);
+        expect(fatal(loaded.has_value())) << messageOf(loaded);
+        const bool sameSettings = settingsByName(*loaded) == settingsByName(original);
+        expect(sameSettings) << "a loaded block holds other settings than the one saved";
+
+        auto originalRuntime = Runtime::create(std::move(original));
+        expect(fatal(originalRuntime.has_value()));
+        expect(originalRuntime->runAndWait().has_value());
+        const Collected fromOriginal = takeCollected("saved-document");
+
+        const auto resaved = originalRuntime->graph().toYaml();
+        expect(fatal(resaved.has_value())) << messageOf(resaved);
+        expect(*resaved == *saved) << std::format("saved before the run:\n{}\nsaved after it:\n{}", *saved, *resaved);
+
+        auto loadedRuntime = Runtime::create(std::move(*loaded));
+        expect(fatal(loadedRuntime.has_value())) << messageOf(loadedRuntime);
+        expect(loadedRuntime->runAndWait().has_value());
+        const Collected fromLoaded = takeCollected("saved-document");
+
+        expect(eq(fromOriginal.samples.size(), 4096UZ));
+        expect(fromOriginal.samples == fromLoaded.samples) << "the loaded graph changed the stream";
+        expect(sameTags(fromOriginal.tags, fromLoaded.tags)) << "the loaded graph changed the tag sequence";
+    };
+
+    "toYaml() writes a view of a subgraph's interior and refuses an empty graph"_test = [] {
+        registerTestBlocks();
+        RuntimeGraph graph;
+        auto         subgraph = graph.emplaceSubgraph("inner");
+        expect(fatal(subgraph.has_value()));
+        auto inner = graph.interior(*subgraph);
+        expect(fatal(inner.has_value()));
+        expect(inner->emplace("qa::Scale", "innerScale").has_value());
+
+        const auto written = inner->toYaml();
+        expect(fatal(written.has_value())) << messageOf(written);
+        expect(written->contains("qa::Scale") && written->contains("innerScale")) << *written;
+
+        RuntimeGraph moved = std::move(graph);
+        const auto   empty = graph.toYaml(); // NOLINT(bugprone-use-after-move)
+        expect(!empty.has_value()) << "toYaml() wrote a moved-from graph";
+    };
+
+    "the schedulers a graph can name include the breadth-first and depth-first ones"_test = [] {
+        registerTestBlocks();
+        const std::vector<std::string> types = RuntimeGraph::availableSchedulerTypes();
+        expect(std::ranges::is_sorted(types));
+        for (const std::string_view key : {"gr::scheduler::Simple<single_threaded>", "gr::scheduler::BreadthFirst<single_threaded>", "gr::scheduler::DepthFirst<multi_threaded>"}) {
+            expect(std::ranges::contains(types, key)) << key;
+        }
+
+        RuntimeGraph graph;
+        auto         source = graph.emplace("qa::RampSource", "source", {{"n_samples", gr::Size_t{256U}}});
+        auto         sink   = graph.emplace("qa::RecordingSink", "scheduler-type-sink");
+        expect(fatal(source.has_value() && sink.has_value()));
+        expect(graph.connect(*source, "out", *sink, "in").has_value());
+        auto created = Runtime::create(std::move(graph), "gr::scheduler::DepthFirst<multi_threaded>");
+        expect(fatal(created.has_value())) << messageOf(created);
+        expect(created->runAndWait().has_value());
+        expect(eq(takeCollected("scheduler-type-sink").samples.size(), 256UZ));
+    };
+
+#ifdef INTERNAL_ENABLE_BLOCK_PLUGINS
+    "a graph built over a loader reaches the loader's plugin block, and one over the process's loader does not"_test = [] {
+        constexpr std::string_view     kSourceKey = "good::fixed_source<float32>";
+        auto                           loader     = std::make_shared<PluginLoader>(globalBlockRegistry(), globalSchedulerRegistry(), std::vector<std::string>{std::string(TESTS_BINARY_PATH) + "/plugins"});
+        const std::vector<std::string> blocks     = RuntimeGraph::availableBlockTypes(*loader);
+        expect(fatal(std::ranges::contains(blocks, kSourceKey))) << "the loader holds no plugin block";
+        expect(std::ranges::is_sorted(blocks));
+
+        RuntimeGraph viaLoader(loader);
+        expect(viaLoader.emplace(kSourceKey, "source").has_value());
+        RuntimeGraph viaProcess;
+        expect(!viaProcess.emplace(kSourceKey, "source").has_value()) << "the process's loader built a block only the program's loader holds";
+    };
+#endif
+};

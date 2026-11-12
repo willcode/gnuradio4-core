@@ -177,4 +177,4 @@ set_target_properties(ordinary_library entry_point_only_plugin PROPERTIES LIBRAR
 
 # a name that reads as a shared object but is not one the scan opens; it is never dlopened, so an empty file suffices
 file(MAKE_DIRECTORY ${TESTS_BINARY_PATH}/block_library_skipped)
-file(TOUCH ${TESTS_BINARY_PATH}/block_library_skipped/libnotopened.so.1)
+file(TOUCH ${TESTS_BINARY_PATH}/block_library_skipped/libnotopened${CMAKE_SHARED_MODULE_SUFFIX}.1)

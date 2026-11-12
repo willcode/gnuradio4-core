@@ -81,11 +81,10 @@ if(GR_ENABLE_BLOCK_REGISTRY)
     COMPONENT CORE)
 endif()
 
-# grinfo, a consumer of the installed headers and of ShippedSchedulers.hpp as gnuradio-rungraph is. It reports the
-# registered blocks, which only a build with the registry has.
+# grinfo, a consumer of the installed headers. It reports the registered blocks, which only a build with the registry
+# has.
 if(GR_ENABLE_BLOCK_REGISTRY)
   add_executable(grinfo grinfo_main.cpp)
-  target_include_directories(grinfo PRIVATE ${PROJECT_SOURCE_DIR}/core/src)
   # gnuradio-doctools carries the writer of its Markdown and HTML forms
   target_link_libraries(grinfo PRIVATE gnuradio-doctools)
   if(TARGET gnuradio-plugin)
