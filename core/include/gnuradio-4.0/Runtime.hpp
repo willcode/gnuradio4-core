@@ -48,7 +48,9 @@ struct GNURADIO_EXPORT RuntimeError {
 };
 
 struct GNURADIO_EXPORT EdgeSpec {
-    std::size_t minBufferSize = 0; // 0 selects the framework's default for the port's value type
+    std::size_t  minBufferSize = 0; // 0 selects the framework's default for the port's value type
+    std::int32_t weight        = 0;
+    std::string  name{}; // empty selects the framework's default name
 };
 
 /// A message-plane command, with the enumerators and values of the framework's `message::Command`.
@@ -108,6 +110,10 @@ public:
     [[nodiscard]] std::set<std::string> writableMembers() const;
 
     [[nodiscard]] property_map metaInformation() const;
+    /// Replaces the block's meta-information with `information`. The block keeps its `block::kAttributesMetaKey` entry,
+    /// its declared attributes and version, when `information` holds no such key. Call it while no scheduler runs the
+    /// block.
+    void setMetaInformation(property_map information);
 
     /// The names `RuntimeGraph::connect()` accepts for the block's ports. An element of a port collection is named
     /// `base#index`, such as `in#1`.
@@ -124,11 +130,43 @@ private:
     bool                          _isScheduler = false;
 };
 
+/// One edge of a graph. Each port carries the name `connect()` accepts, also for an edge made by index.
+/// `edge.minBufferSize` is the minimum the edge records, and `edge.name` is "unnamed edge" when none was given.
+struct GNURADIO_EXPORT RuntimeEdge {
+    BlockHandle sourceBlock;
+    std::string sourcePort;
+    BlockHandle destinationBlock;
+    std::string destinationPort;
+    EdgeSpec    edge;
+};
+
+/// One port of a block, as `RuntimeGraph::inputPorts()` and `outputPorts()` describe it. A setting that resizes a port
+/// collection lists the block's ports again. `minSamples` and `maxSamples` are the requirement the port declared when
+/// its block's ports were last listed.
+struct GNURADIO_EXPORT RuntimePort {
+    std::string name;     // the name connect() accepts, such as "out", or "in#1" for element 1 of a collection
+    std::string typeName; // the value type, as the port spells it
+    bool        isInput       = false;
+    bool        isMessage     = false;
+    bool        isOptional    = false;
+    bool        isSynchronous = false;
+    bool        isConnected   = false; // true while a running scheduler holds the port connected
+    std::string domain;
+    std::string collection;     // the collection's name for one of its elements, empty otherwise
+    std::size_t index      = 0; // the element's position in its collection, 0 otherwise
+    std::size_t minSamples = 0;
+    std::size_t maxSamples = 0;
+};
+
 /**
  * @brief A flow graph built by name, before it runs.
  *
  * A graph takes its blocks and its scheduler from a plugin loader: the process's loader, `gr::globalPluginLoader()`,
  * or the loader `fromYaml()` is given. `Runtime::create()` takes the graph over.
+ *
+ * A RuntimeGraph either owns its graph or views one a subgraph block or a scheduler owns. `interior()` returns a
+ * view. A view does not destroy what it names, and an edit through a view edits the viewed graph. Another thread may
+ * call `edges()`, `inputPorts()` and `outputPorts()` on a running graph only while no edit is in flight.
  */
 class GNURADIO_EXPORT RuntimeGraph {
 public:
@@ -158,8 +196,18 @@ public:
     /// `rejected` holds the refusal.
     [[nodiscard]] std::expected<BlockHandle, RuntimeError> add(std::shared_ptr<BlockModel> block, std::string_view name = {});
 
+    /// Adds a nested graph. The handle names it as a block here, and `interior()` opens it for wiring. The nested graph
+    /// builds its blocks through this graph's loader. A parameter the graph refuses is an error.
+    [[nodiscard]] std::expected<BlockHandle, RuntimeError> emplaceSubgraph(std::string_view name, property_map parameters = {});
+
+    /// A view of the interior of a subgraph, or of the graph a nested scheduler holds.
+    [[nodiscard]] std::expected<RuntimeGraph, RuntimeError> interior(const BlockHandle& block) const;
+
     /// The blocks of the graph and of its nested graphs, or with `Recursive::No` those of the graph alone.
     [[nodiscard]] std::vector<BlockHandle> blocks(Recursive recursive = Recursive::Yes) const;
+
+    /// Removes `block` and the edges that end at it. A block the graph does not hold is an error.
+    [[nodiscard]] std::expected<void, RuntimeError> remove(const BlockHandle& block);
 
     /// The block whose unique name is `name`, else the one block whose name is `name`. A block `fromYaml()` read from a
     /// document entry that carries a `unique_name` also answers to that name. A name no block carries and a name two
@@ -170,6 +218,19 @@ public:
     /// does not have is an error that lists the names it has.
     [[nodiscard]] std::expected<void, RuntimeError> connect(const BlockHandle& sourceBlock, std::string_view sourcePort, //
         const BlockHandle& destinationBlock, std::string_view destinationPort, EdgeSpec edge = {});
+
+    /// The edges of this level of the graph. A subgraph's own edges are read through `interior()`.
+    [[nodiscard]] std::vector<RuntimeEdge> edges() const;
+
+    /// Describes each port `BlockHandle::inputPortNames()` and `outputPortNames()` list, in the same order.
+    [[nodiscard]] std::vector<RuntimePort> inputPorts(const BlockHandle& block) const;
+    [[nodiscard]] std::vector<RuntimePort> outputPorts(const BlockHandle& block) const;
+
+    /// Exports the port `portName` of `innerBlock` as `exportedName`. Call it on the view `interior()` returned. The
+    /// exported port then appears on the subgraph's own handle in the parent.
+    [[nodiscard]] std::expected<void, RuntimeError> exportPort(const BlockHandle& innerBlock, bool isInput, std::string_view portName, std::string_view exportedName);
+
+    [[nodiscard]] std::expected<void, RuntimeError> unexportPort(const BlockHandle& innerBlock, bool isInput, std::string_view portName);
 
     /// Loads a graph document as `gr::loadGrc` does, through `loader`, the process's loader when it is null.
     ///
@@ -259,6 +320,9 @@ public:
     /// scheduler, for a graph that is not paused or that the resume leaves not running.
     [[nodiscard]] std::expected<settings::Values, settings::Rejected> resume();
 
+    /// Returns once no run is in progress.
+    void wait() const;
+
     /// Requests the stop of the run in progress, by `start()` or by `runAndWait()` on another thread, and returns once
     /// the run has ended. Without a run in progress it does nothing.
     void stop();
@@ -277,6 +341,13 @@ public:
     [[nodiscard]] std::expected<void, RuntimeError> result() const;
 
     [[nodiscard]] State state() const noexcept;
+
+    /// Asks the scheduler to move to `newState`. A transition the scheduler refuses is an error.
+    [[nodiscard]] std::expected<void, RuntimeError> requestState(State newState);
+
+    /// A view of the graph the scheduler runs. `create()` moved the graph into the scheduler, so the view is of that
+    /// graph and not of the RuntimeGraph the Runtime was created from. It is empty on a moved-from Runtime.
+    [[nodiscard]] RuntimeGraph graph() const;
 
     /// The scheduler as a block handle. Its settings, such as `timeout_ms`, are read like any block's. The handle keeps
     /// the scheduler and the graph's plugin loader alive after the Runtime is destroyed, and it is invalid on a
@@ -312,6 +383,26 @@ public:
     /// The call never waits for the run. When the input is full, the call drops the message and returns an error, and
     /// `gr::message::droppedMessageCount()` counts the drop.
     [[nodiscard]] std::expected<void, RuntimeError> send(RuntimeCommand command, std::string_view serviceName, std::string_view endpoint, property_map payload = {}, std::string_view clientRequestID = {});
+
+    /// Holds the workers out of `work()` for the length of a live graph edit. Destroying the guard lets them back in,
+    /// also after the Runtime is moved or destroyed. Until then the guard keeps the scheduler and its graph alive.
+    class GNURADIO_EXPORT QuiescenceGuard {
+    public:
+        ~QuiescenceGuard();
+        QuiescenceGuard(QuiescenceGuard&& other) noexcept;
+        QuiescenceGuard& operator=(QuiescenceGuard&&)      = delete;
+        QuiescenceGuard(const QuiescenceGuard&)            = delete;
+        QuiescenceGuard& operator=(const QuiescenceGuard&) = delete;
+
+    private:
+        friend class Runtime;
+        explicit QuiescenceGuard(std::shared_ptr<SchedulerModel> scheduler) noexcept;
+        std::shared_ptr<SchedulerModel> _scheduler;
+    };
+
+    /// Waits until no worker is inside `work()` and holds them out until the guard is destroyed. The message plane's
+    /// edit messages are not held back.
+    [[nodiscard]] QuiescenceGuard quiesce();
 
 private:
     struct Impl;

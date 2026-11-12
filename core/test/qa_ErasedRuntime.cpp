@@ -278,6 +278,41 @@ struct TallySink : Block<TallySink> {
     }
 };
 
+/// an ordinary output beside an optional one
+struct DualSource : Block<DualSource> {
+    PortOut<float>           out;
+    PortOut<float, Optional> monitor;
+
+    GR_MAKE_REFLECTABLE(DualSource, out, monitor);
+
+    work::Status processBulk(OutputSpanLike auto& outSpan, OutputSpanLike auto& monitorSpan) {
+        outSpan.publish(0UZ);
+        monitorSpan.publish(0UZ);
+        return work::Status::DONE;
+    }
+};
+
+/// an asynchronous input beside a synchronous output
+struct AsyncInput : Block<AsyncInput> {
+    PortIn<float, Async> in;
+    PortOut<float>       out;
+
+    GR_MAKE_REFLECTABLE(AsyncInput, in, out);
+
+    work::Status processBulk(InputSpanLike auto&, OutputSpanLike auto&) { return work::Status::OK; }
+};
+
+/// a message input beside a stream input that declares its sample counts
+struct ControlledChunks : Block<ControlledChunks> {
+    MsgPortIn                                  control;
+    PortIn<float, RequiredSamples<64U, 1024U>> in;
+    PortOut<float>                             out;
+
+    GR_MAKE_REFLECTABLE(ControlledChunks, control, in, out);
+
+    work::Status processBulk(InputSpanLike auto&, OutputSpanLike auto&) { return work::Status::OK; }
+};
+
 /// a source whose start() throws. Every run of its graph fails.
 struct FailingStartSource : Block<FailingStartSource> {
     PortOut<float> out;
@@ -411,6 +446,20 @@ inline std::thread stopDuringStart(gr::Runtime& runtime) {
     });
 }
 
+/// a block that declares version 2
+struct VersionedRelay : Block<VersionedRelay> {
+    static constexpr auto attributes = gr::block::describe(2U);
+
+    PortIn<float>  in;
+    PortOut<float> out;
+
+    GR_MAKE_REFLECTABLE(VersionedRelay, in, out);
+
+    explicit VersionedRelay(property_map init = {}) : Block<VersionedRelay>(std::move(init)) {}
+
+    [[nodiscard]] constexpr float processOne(float value) const noexcept { return value; }
+};
+
 /// a block without ports whose start() fails a gain above 10, which its device lacks, and which runs until stopped
 struct GainCappedAtStart : Block<GainCappedAtStart> {
     struct Settings {
@@ -470,9 +519,15 @@ inline void registerTestBlocks() {
                && registry.insert<EndlessSource>("=qa::EndlessSource") && registry.insert<CountingSink>("=qa::CountingSink")                 //
                && registry.insert<FailingStartSource>("=qa::FailingStartSource") && registry.insert<TallySink>("=qa::TallySink")             //
                && registry.insert<ReportingSource>("=qa::ReportingSource") && registry.insert<LatchedStartSource>("=qa::LatchedStartSource") //
-               && registry.insert<GainCappedAtStart>("=qa::GainCappedAtStart");
+               && registry.insert<GainCappedAtStart>("=qa::GainCappedAtStart") && registry.insert<VersionedRelay>("=qa::VersionedRelay");
     }();
     expect(registered) << "the test blocks must reach the global registry";
+}
+
+/// "gr::Foo#17" -> "gr::Foo": the id is process-unique, so two arms never share one
+inline std::string typeOf(std::string_view uniqueName) {
+    const auto separator = uniqueName.rfind('#');
+    return std::string(separator == std::string_view::npos ? uniqueName : uniqueName.substr(0UZ, separator));
 }
 
 /// the same three-block chain, built with the typed API
@@ -1979,4 +2034,420 @@ const boost::ut::suite<"native graph adoption"> nativeAdoptionTests = [] {
         expect(eq(qa_runtime::takeCollected("adopted_sink").samples.size(), std::size_t{64}));
     };
     "null native graph is refused"_test = [] { expect(throws<std::invalid_argument>([] { std::ignore = RuntimeGraph::adopt({}, {}); })); };
+};
+
+const boost::ut::suite<"graph structure"> graphStructureTests = [] {
+    using namespace boost::ut;
+    using namespace gr;
+    using namespace qa_runtime;
+
+    "a subgraph exports the ports of its interior and delivers the stream of the flat chain"_test = [] {
+        registerTestBlocks();
+        runTyped(typedChain("nested-flat", 4096U, 3.0f));
+        const Collected flat = takeCollected("nested-flat");
+
+        RuntimeGraph graph;
+        auto         source   = graph.emplace("qa::RampSource", "source", {{"n_samples", gr::Size_t{4096U}}});
+        auto         subgraph = graph.emplaceSubgraph("inner");
+        auto         sink     = graph.emplace("qa::RecordingSink", "nested-erased");
+        expect(fatal(source.has_value() && subgraph.has_value() && sink.has_value()));
+
+        auto inner = graph.interior(*subgraph);
+        expect(fatal(inner.has_value())) << messageOf(inner);
+        auto scale = inner->emplace("qa::Scale", "scale", {{"gain", 3.0f}});
+        expect(fatal(scale.has_value()));
+        expect(subgraph->inputPortNames().empty() && subgraph->outputPortNames().empty()) << "an unexported subgraph has no ports";
+        expect(inner->exportPort(*scale, true, "in", "in").has_value());
+        expect(inner->exportPort(*scale, false, "out", "out").has_value());
+        expect(subgraph->inputPortNames() == std::vector<std::string>{"in"});
+        expect(subgraph->outputPortNames() == std::vector<std::string>{"out"});
+
+        expect(graph.connect(*source, "out", *subgraph, "in").has_value());
+        expect(graph.connect(*subgraph, "out", *sink, "in").has_value());
+
+        auto runtime = Runtime::create(std::move(graph));
+        expect(fatal(runtime.has_value())) << messageOf(runtime);
+        expect(runtime->runAndWait().has_value());
+
+        const Collected nested = takeCollected("nested-erased");
+        expect(eq(nested.samples.size(), flat.samples.size()));
+        expect(flat.samples == nested.samples) << "a subgraph changed the stream";
+        expect(sameTags(flat.tags, nested.tags)) << "a subgraph changed the tag sequence";
+    };
+
+    "unexporting a port takes it off the subgraph's handle"_test = [] {
+        registerTestBlocks();
+        RuntimeGraph graph;
+        auto         subgraph = graph.emplaceSubgraph("inner");
+        expect(fatal(subgraph.has_value()));
+        auto inner = graph.interior(*subgraph);
+        expect(fatal(inner.has_value()));
+        auto scale = inner->emplace("qa::Scale", "scale");
+        expect(fatal(scale.has_value()));
+
+        expect(inner->exportPort(*scale, false, "out", "exported").has_value());
+        expect(subgraph->outputPortNames() == std::vector<std::string>{"exported"});
+        auto sink = graph.emplace("qa::RecordingSink", "unexport-sink");
+        expect(fatal(sink.has_value()));
+        expect(graph.connect(*subgraph, "exported", *sink, "in").has_value());
+
+        expect(inner->unexportPort(*scale, false, "out").has_value());
+        expect(subgraph->outputPortNames().empty());
+        expect(!graph.interior(*sink).has_value()) << "a block that is no graph opened as one";
+        expect(!graph.exportPort(*scale, false, "out", "again").has_value()) << "exportPort() on a graph that is no subgraph's interior";
+    };
+
+    "a view lists the blocks of its subgraph and agrees with the framework's own flatten"_test = [] {
+        registerTestBlocks();
+        RuntimeGraph graph;
+        auto         source   = graph.emplace("qa::RampSource", "source", {{"n_samples", gr::Size_t{64U}}});
+        auto         subgraph = graph.emplaceSubgraph("inner");
+        expect(fatal(source.has_value() && subgraph.has_value()));
+
+        auto inner = graph.interior(*subgraph);
+        expect(fatal(inner.has_value()));
+        expect(inner->emplace("qa::Scale", "innerScale").has_value());
+        auto deeper = inner->emplaceSubgraph("deeper");
+        expect(fatal(deeper.has_value()));
+        auto deepest = inner->interior(*deeper);
+        expect(fatal(deepest.has_value()));
+        expect(deepest->emplace("qa::Scale", "deepestScale").has_value());
+
+        expect(eq(graph.blocks(RuntimeGraph::Recursive::No).size(), 2UZ));
+        expect(eq(inner->blocks(RuntimeGraph::Recursive::No).size(), 2UZ));
+
+        std::vector<std::string> fromEntry;
+        for (const BlockHandle& handle : graph.blocks()) {
+            fromEntry.push_back(typeOf(handle.uniqueName()));
+        }
+
+        gr::Graph reference;
+        reference.emplaceBlock<RampSource>({{"name", std::string("source")}});
+        auto  referenceSubgraph = std::make_shared<GraphWrapper<gr::Graph>>();
+        auto& referenceInner    = *referenceSubgraph->graph();
+        referenceInner.emplaceBlock<Scale>({{"name", std::string("innerScale")}});
+        auto  referenceDeeper  = std::make_shared<GraphWrapper<gr::Graph>>();
+        auto& referenceDeepest = *referenceDeeper->graph();
+        referenceDeepest.emplaceBlock<Scale>({{"name", std::string("deepestScale")}});
+        referenceInner.addBlock(referenceDeeper);
+        reference.addBlock(referenceSubgraph);
+
+        std::vector<std::string> fromFlatten;
+        const gr::Graph          flattened = graph::flatten<block::Category::All>(reference);
+        for (const std::shared_ptr<BlockModel>& block : flattened.blocks()) {
+            fromFlatten.push_back(typeOf(block->uniqueName()));
+        }
+        std::ranges::sort(fromEntry);
+        std::ranges::sort(fromFlatten);
+        expect(fromEntry == fromFlatten) << std::format("entry saw [{}], flatten saw [{}]", fromEntry, fromFlatten);
+    };
+
+    "a nested graph that refuses its parameters is refused by emplaceSubgraph()"_test = [] {
+        RuntimeGraph graph;
+        expect(nothrow([&] { std::ignore = graph.emplaceSubgraph("sub", property_map{{"qa_undeclared", 1.0f}}); }));
+        const auto refused = graph.emplaceSubgraph("refused", property_map{{"qa_undeclared", 1.0f}});
+        expect(!refused.has_value()) << "a nested graph that refused its parameters was added";
+        expect(graph.blocks().empty()) << "a refused nested graph stayed in the graph";
+        expect(graph.emplaceSubgraph("sub").has_value()) << "a nested graph with no parameters is added";
+    };
+
+    "remove() takes a block and its edges out, and its document name stops finding it"_test = [] {
+        registerTestBlocks();
+        constexpr std::string_view document = "blocks:\n"
+                                              "  - id: qa::Scale\n    unique_name: left\n    parameters:\n      name: twin\n"
+                                              "  - id: qa::Scale\n    unique_name: right\n    parameters:\n      name: twin\n";
+        auto                       loaded   = RuntimeGraph::fromYaml(nullptr, document);
+        expect(fatal(loaded.has_value())) << messageOf(loaded);
+        const auto left  = loaded->find("left");
+        const auto right = loaded->find("right");
+        expect(fatal(left.has_value() && right.has_value()));
+        expect(loaded->connect(*left, "out", *right, "in").has_value());
+        expect(eq(loaded->edges().size(), 1UZ));
+
+        expect(fatal(loaded->remove(*left).has_value()));
+        expect(!loaded->find("left").has_value()) << "a removed block still answers to its document name";
+        expect(loaded->find("twin").has_value()) << "the name the remaining block carries alone does not find it";
+        expect(loaded->edges().empty()) << "an edge outlived the block it started at";
+        expect(!loaded->remove(*left).has_value()) << "a block removed twice";
+        expect(!loaded->remove(BlockHandle{}).has_value());
+    };
+
+    "a graph lists its edges by the port names connect() accepts, with the spec each was made with"_test = [] {
+        registerTestBlocks();
+        const auto edgeInto = [](const std::vector<RuntimeEdge>& edges, std::string_view block, std::string_view port) {
+            const auto found = std::ranges::find_if(edges, [&](const RuntimeEdge& edge) { return edge.destinationBlock.uniqueName() == block && edge.destinationPort == port; });
+            return found == edges.end() ? std::optional<RuntimeEdge>{} : std::optional<RuntimeEdge>(*found);
+        };
+
+        constexpr gr::Size_t kSamples = 4096U;
+        RuntimeGraph         graph;
+        auto                 source = graph.emplace("qa::RampSource", "source", {{"n_samples", kSamples}, {"tag_every", gr::Size_t{0U}}});
+        auto                 sum    = graph.emplace("qa::SumInputs", "sum", {{"n_inputs", gr::Size_t{2U}}});
+        auto                 sink   = graph.emplace("qa::RecordingSink", "edges-sink");
+        expect(fatal(source.has_value() && sum.has_value() && sink.has_value()));
+
+        const EdgeSpec explicitSpec{.minBufferSize = 8192UZ, .weight = 7, .name = "explicit"};
+        expect(graph.connect(*source, "out", *sum, "in#1", explicitSpec).has_value());
+        expect(graph.connect(*source, "out", *sum, "in#0").has_value());
+        expect(graph.connect(*sum, "out", *sink, "in").has_value());
+
+        const std::vector<RuntimeEdge> edges = graph.edges();
+        expect(eq(edges.size(), 3UZ));
+        const std::optional<RuntimeEdge> withSpec = edgeInto(edges, sum->uniqueName(), "in#1");
+        expect(fatal(withSpec.has_value())) << "a collection element's edge is listed by the element's name";
+        expect(eq(withSpec->sourceBlock.uniqueName(), source->uniqueName()));
+        expect(eq(withSpec->sourcePort, std::string("out")));
+        expect(eq(withSpec->edge.minBufferSize, explicitSpec.minBufferSize));
+        expect(eq(withSpec->edge.weight, explicitSpec.weight));
+        expect(eq(withSpec->edge.name, explicitSpec.name));
+
+        const std::optional<RuntimeEdge> withoutSpec = edgeInto(edges, sum->uniqueName(), "in#0");
+        expect(fatal(withoutSpec.has_value()));
+        expect(eq(withoutSpec->edge.weight, 0));
+        expect(eq(withoutSpec->edge.name, std::string("unnamed edge")));
+        expect(gt(withoutSpec->edge.minBufferSize, 0UZ)) << "an edge given no size reports the size the framework chose";
+
+        auto runtime = Runtime::create(std::move(graph));
+        expect(fatal(runtime.has_value())) << messageOf(runtime);
+        expect(runtime->runAndWait().has_value());
+        expect(eq(takeCollected("edges-sink").samples.size(), std::size_t{kSamples}));
+    };
+
+    "a loaded document's edges by index are listed by port name"_test = [] {
+        registerTestBlocks();
+        constexpr std::string_view document = R"yaml(blocks:
+  - id: qa::RampSource
+    parameters:
+      name: source
+  - id: qa::SumInputs
+    parameters:
+      name: sum
+  - id: qa::RecordingSink
+    parameters:
+      name: sink
+connections:
+  - [source, 0, sum, [0, 0]]
+  - [source, 0, sum, [0, 1]]
+  - [sum, 0, sink, 0]
+)yaml";
+        auto                       loaded   = RuntimeGraph::fromYaml(nullptr, document);
+        expect(fatal(loaded.has_value())) << messageOf(loaded);
+
+        std::vector<std::string> spelled;
+        for (const RuntimeEdge& edge : loaded->edges()) {
+            spelled.push_back(std::format("{}.{} -> {}.{}", edge.sourceBlock.name(), edge.sourcePort, edge.destinationBlock.name(), edge.destinationPort));
+            const std::vector<std::string> outputs = edge.sourceBlock.outputPortNames();
+            const std::vector<std::string> inputs  = edge.destinationBlock.inputPortNames();
+            expect(std::ranges::find(outputs, edge.sourcePort) != outputs.end()) << edge.sourcePort;
+            expect(std::ranges::find(inputs, edge.destinationPort) != inputs.end()) << edge.destinationPort;
+        }
+        std::ranges::sort(spelled);
+        expect(spelled == std::vector<std::string>{"source.out -> sum.in#0", "source.out -> sum.in#1", "sum.out -> sink.in"}) << std::format("{}", spelled);
+    };
+
+    "a block's ports are described one by one, as the name lists give them"_test = [] {
+        registerTestBlocks();
+        RuntimeGraph graph;
+        auto         scale        = graph.emplace("qa::Scale", "scale");
+        auto         sum          = graph.emplace("qa::SumInputs", "sum");
+        auto         dual         = graph.add(std::make_shared<BlockWrapper<DualSource>>(), "dual");
+        auto         async        = graph.add(std::make_shared<BlockWrapper<AsyncInput>>(), "async");
+        auto         chunkedModel = std::make_shared<BlockWrapper<ControlledChunks>>();
+        auto         chunked      = graph.add(chunkedModel, "chunked");
+        expect(fatal(scale.has_value() && sum.has_value() && dual.has_value() && async.has_value() && chunked.has_value()));
+
+        const auto describedAsListed = [&graph](const BlockHandle& block, bool isInput) {
+            const std::vector<std::string> names = isInput ? block.inputPortNames() : block.outputPortNames();
+            const std::vector<RuntimePort> ports = isInput ? graph.inputPorts(block) : graph.outputPorts(block);
+            expect(fatal(eq(ports.size(), names.size()))) << block.name();
+            for (std::size_t i = 0UZ; i < ports.size(); ++i) {
+                expect(eq(ports[i].name, names[i])) << block.name();
+                expect(ports[i].isInput == isInput) << names[i];
+            }
+            return ports;
+        };
+        for (const BlockHandle& block : graph.blocks()) {
+            std::ignore = describedAsListed(block, true);
+            std::ignore = describedAsListed(block, false);
+        }
+
+        const std::vector<RuntimePort> elements = describedAsListed(*sum, true);
+        expect(fatal(!elements.empty()));
+        for (std::size_t i = 0UZ; i < elements.size(); ++i) {
+            expect(eq(elements[i].collection, std::string("in"))) << elements[i].name;
+            expect(eq(elements[i].index, i)) << elements[i].name;
+        }
+        const std::vector<RuntimePort> scaleInputs = describedAsListed(*scale, true);
+        expect(fatal(eq(scaleInputs.size(), 1UZ)));
+        expect(scaleInputs.front().collection.empty()) << "a port outside a collection names none";
+        expect(scaleInputs.front().isSynchronous && !scaleInputs.front().isOptional);
+
+        const auto flagOf = [](const std::vector<RuntimePort>& ports, std::string_view name, bool RuntimePort::*flag) -> std::optional<bool> {
+            const auto found = std::ranges::find_if(ports, [name](const RuntimePort& port) { return port.name == name; });
+            return found == ports.end() ? std::nullopt : std::optional<bool>((*found).*flag);
+        };
+        const std::vector<RuntimePort> dualOutputs = describedAsListed(*dual, false);
+        expect(flagOf(dualOutputs, "monitor", &RuntimePort::isOptional) == std::optional<bool>(true)) << "a port declared Optional reports so";
+        expect(flagOf(dualOutputs, "out", &RuntimePort::isOptional) == std::optional<bool>(false));
+        expect(flagOf(describedAsListed(*async, true), "in", &RuntimePort::isSynchronous) == std::optional<bool>(false)) << "a port declared Async reports so";
+        expect(flagOf(describedAsListed(*async, false), "out", &RuntimePort::isSynchronous) == std::optional<bool>(true));
+
+        const std::vector<RuntimePort> chunkedInputs = describedAsListed(*chunked, true);
+        expect(flagOf(chunkedInputs, "control", &RuntimePort::isMessage) == std::optional<bool>(true)) << "a message port reports so";
+        expect(flagOf(chunkedInputs, "in", &RuntimePort::isMessage) == std::optional<bool>(false));
+        const auto chunkedIn = std::ranges::find_if(chunkedInputs, [](const RuntimePort& port) { return port.name == "in"; });
+        expect(fatal(chunkedIn != chunkedInputs.end()));
+        const ControlledChunks& chunkedBlock = chunkedModel->blockRef();
+        expect(eq(chunkedIn->minSamples, chunkedBlock.in.min_samples)) << "the minimum the port declares";
+        expect(eq(chunkedIn->maxSamples, chunkedBlock.in.max_samples)) << "the maximum the port declares";
+        expect(eq(chunkedIn->domain, std::string(chunkedBlock.in.domain()))) << "the port's compute domain";
+    };
+
+    "setMetaInformation() replaces the meta-information of a block that declares no attributes"_test = [] {
+        registerTestBlocks();
+        RuntimeGraph graph;
+        auto         scale = graph.emplace("qa::Scale", "scale", {{"gain", 2.0f}});
+        expect(fatal(scale.has_value()));
+
+        scale->setMetaInformation({{"qa_meta", std::string("kept")}});
+        const property_map meta = scale->metaInformation();
+        expect(eq(meta.size(), 1UZ));
+        const auto kept = meta.find(convert_string_domain(std::string("qa_meta")));
+        expect(fatal(kept != meta.end()));
+        expect(eq(kept->second.value_or(std::string_view{}), std::string_view("kept")));
+
+        BlockHandle empty;
+        expect(nothrow([&] { empty.setMetaInformation({}); }));
+        expect(empty.metaInformation().empty());
+    };
+
+    "setMetaInformation() keeps the attributes and version a block declares"_test = [] {
+        registerTestBlocks();
+        RuntimeGraph graph;
+        auto         relay = graph.emplace("qa::VersionedRelay", "relay");
+        expect(fatal(relay.has_value()));
+        const property_map declared = relay->metaInformation();
+        expect(fatal(declared.contains(gr::block::kAttributesMetaKey))) << "the block carries no declared attributes";
+
+        relay->setMetaInformation({{"qa_meta", std::string("kept")}});
+        const property_map meta = relay->metaInformation();
+        expect(eq(meta.size(), 2UZ));
+        expect(meta.contains(convert_string_domain(std::string("qa_meta")))) << "the caller's key is missing";
+        const auto attributes = meta.find(gr::block::kAttributesMetaKey);
+        expect(fatal(attributes != meta.end())) << "the call dropped the declared attributes";
+        expect(attributes->second == declared.find(gr::block::kAttributesMetaKey)->second) << "the declared attributes changed";
+        const property_map* fields = attributes->second.get_if<property_map>();
+        expect(fatal(fields != nullptr && fields->contains(gr::block::kVersionKey))) << "the attributes carry no version";
+        expect(eq(gr::block::detail::versionFrom(fields->find(gr::block::kVersionKey)->second).value_or(0U), 2U)) << "the version is not the declared one";
+    };
+};
+
+const boost::ut::suite<"runtime additions"> runtimeAdditionTests = [] {
+    using namespace boost::ut;
+    using namespace gr;
+    using namespace qa_runtime;
+
+    "wait() returns once the run has ended, and at once without a run"_test = [] {
+        registerTestBlocks();
+        auto runtime = erasedChain("wait-sink", 4096U, 2.0f);
+        expect(fatal(runtime.has_value())) << messageOf(runtime);
+        runtime->wait();
+        expect(runtime->waitFor(std::chrono::nanoseconds::zero())) << "no run is in progress before the first start";
+
+        expect(fatal(runtime->start().has_value()));
+        runtime->wait();
+        expect(runtime->waitFor(std::chrono::nanoseconds::zero())) << "wait() returned while the run went on";
+        expect(runtime->result().has_value());
+        expect(eq(takeCollected("wait-sink").samples.size(), 4096UZ));
+
+        Runtime empty = std::move(*runtime);
+        expect(nothrow([&] { runtime->wait(); })) << "wait() on a moved-from Runtime";
+    };
+
+    "requestState() moves the scheduler of a running graph and reports a refused transition"_test = [] {
+        registerTestBlocks();
+        auto runtime = endlessChain("state-sink");
+        expect(fatal(runtime.has_value())) << messageOf(runtime);
+        expect(fatal(runtime->start().has_value()));
+        expect(fatal(gt(awaitCountAbove("state-sink", 0UZ), 0UZ))) << "the endless run delivered nothing";
+
+        const std::expected<void, RuntimeError> refused = runtime->requestState(Runtime::State::Idle);
+        expect(!refused.has_value()) << "a running scheduler moved to Idle";
+        expect(runtime->state() != Runtime::State::Idle);
+
+        const std::expected<void, RuntimeError> stopping = runtime->requestState(Runtime::State::RequestedStop);
+        expect(stopping.has_value()) << messageOf(stopping);
+        expect(runtime->waitFor(std::chrono::seconds(10))) << "the requested stop did not end the run";
+        expect(runtime->state() == Runtime::State::Stopped);
+
+        Runtime moved = std::move(*runtime);
+        expect(!runtime->requestState(Runtime::State::Running).has_value()) << "requestState() on a moved-from Runtime";
+    };
+
+    "graph() views the graph the scheduler runs, edges and ports included"_test = [] {
+        registerTestBlocks();
+        const auto connectedOf = [](const std::vector<RuntimePort>& ports) { return !ports.empty() && ports.front().isConnected; };
+
+        RuntimeGraph graph;
+        auto         source = graph.emplace("qa::RampSource", "source", {{"n_samples", gr::Size_t{4096U}}, {"tag_every", gr::Size_t{0U}}});
+        auto         sink   = graph.emplace("qa::RecordingSink", "view-sink");
+        expect(fatal(source.has_value() && sink.has_value()));
+        expect(graph.connect(*source, "out", *sink, "in").has_value());
+        auto runtime = Runtime::create(std::move(graph));
+        expect(fatal(runtime.has_value())) << messageOf(runtime);
+
+        RuntimeGraph view = runtime->graph();
+        expect(eq(view.blocks().size(), 2UZ));
+        const std::vector<RuntimeEdge> edges = view.edges();
+        expect(fatal(eq(edges.size(), 1UZ)));
+        expect(eq(edges.front().sourceBlock.uniqueName(), source->uniqueName()));
+        expect(eq(edges.front().destinationPort, std::string("in")));
+        expect(!connectedOf(view.outputPorts(*source))) << "an output reads connected before the run";
+        expect(!Runtime::create(std::move(view)).has_value()) << "a view created a second runtime";
+
+        expect(runtime->runAndWait().has_value());
+        expect(eq(takeCollected("view-sink").samples.size(), 4096UZ));
+        expect(!connectedOf(runtime->graph().outputPorts(*source))) << "an output reads connected after its blocks stopped";
+        expect(!connectedOf(runtime->graph().inputPorts(*sink))) << "an input reads connected after its block stopped";
+
+        const Runtime moved = std::move(*runtime);
+        expect(runtime->graph().blocks().empty()) << "the view of a moved-from Runtime holds blocks";
+    };
+
+    "a port reads connected while a running scheduler holds it"_test = [] {
+        registerTestBlocks();
+        RuntimeGraph graph;
+        auto         source = graph.emplace("qa::EndlessSource", "source");
+        auto         sink   = graph.emplace("qa::CountingSink", "connected-sink");
+        expect(fatal(source.has_value() && sink.has_value()));
+        expect(graph.connect(*source, "out", *sink, "in").has_value());
+        auto runtime = Runtime::create(std::move(graph));
+        expect(fatal(runtime.has_value())) << messageOf(runtime);
+        expect(fatal(runtime->start().has_value()));
+        expect(fatal(gt(awaitCountAbove("connected-sink", 0UZ), 0UZ))) << "no sample reached the sink";
+
+        const RuntimeGraph view = runtime->graph();
+        expect(view.outputPorts(*source).front().isConnected) << "a running scheduler holds the output connected";
+        expect(view.inputPorts(*sink).front().isConnected) << "a running scheduler holds the input connected";
+        runtime->stop();
+    };
+
+    "a quiescence guard dropped after its runtime moved releases the workers of the runtime it moved to"_test = [] {
+        registerTestBlocks();
+        std::optional<Runtime> moved;
+        std::size_t            nQuiesced = 0UZ;
+        {
+            auto runtime = endlessChain("quiesced-move");
+            expect(fatal(runtime.has_value()));
+            expect(fatal(runtime->start().has_value()));
+            expect(fatal(gt(awaitCountAbove("quiesced-move", 0UZ), 0UZ))) << "the endless run delivered nothing";
+            std::optional<Runtime::QuiescenceGuard> guard(runtime->quiesce());
+            nQuiesced = countedSize("quiesced-move");
+            moved.emplace(std::move(*runtime));
+            guard.reset();
+        }
+        expect(gt(awaitCountAbove("quiesced-move", nQuiesced), nQuiesced)) << "the workers stayed out of work() after the guard was dropped";
+        moved->stop();
+        expect(moved->state() == Runtime::State::Stopped);
+    };
 };

@@ -130,6 +130,59 @@ std::vector<std::string> portNamesOf(BlockModel& model, bool isInput) {
     return names;
 }
 
+// An edge's port by the name connect() accepts. A string-based definition keeps its own name. An index-based one is
+// spelled as portNamesOf lists the port it resolves to, and an index that resolves to no port gives an empty name.
+std::string portNameOf(BlockModel& model, bool isInput, const PortDefinition& definition) {
+    const auto* byIndex = std::get_if<PortDefinition::IndexBased>(&definition.definition);
+    if (byIndex == nullptr) {
+        return std::get<PortDefinition::StringBased>(definition.definition).name;
+    }
+    model.initDynamicPorts();
+    const BlockModel::DynamicPorts& ports = isInput ? model.dynamicInputPorts() : model.dynamicOutputPorts();
+    if (byIndex->topLevel >= ports.size()) {
+        return {};
+    }
+    const BlockModel::DynamicPortOrCollection& entry = ports[byIndex->topLevel];
+    if (const auto* collection = std::get_if<BlockModel::NamedPortCollection>(&entry); collection != nullptr) {
+        return byIndex->subIndex < collection->ports.size() ? std::format("{}#{}", collection->name, byIndex->subIndex) : std::string{};
+    }
+    return byIndex->subIndex == meta::invalid_index ? BlockModel::portName(entry) : std::string{};
+}
+
+RuntimePort describePort(DynamicPort& port, bool isInput, std::string name, std::string_view collection, std::size_t index) {
+    return RuntimePort{.name = std::move(name), //
+        .typeName            = port.typeName(),
+        .isInput             = isInput,
+        .isMessage           = port::decodePortType(port.portMaskInfo()) == PortType::MESSAGE,
+        .isOptional          = port.isOptional(),
+        .isSynchronous       = port.isSynchronous(),
+        .isConnected         = port.isConnected(),
+        .domain              = std::string(port.domain()),
+        .collection          = std::string(collection),
+        .index               = index,
+        .minSamples          = port.min_samples,
+        .maxSamples          = port.max_samples};
+}
+
+// the ports portNamesOf lists, in its order, each described by its own DynamicPort
+std::vector<RuntimePort> portsOf(BlockModel& model, bool isInput) {
+    model.initDynamicPorts();
+    BlockModel::DynamicPorts& ports = isInput ? model.dynamicInputPorts() : model.dynamicOutputPorts();
+
+    std::vector<RuntimePort> described;
+    described.reserve(ports.size());
+    for (BlockModel::DynamicPortOrCollection& entry : ports) {
+        if (auto* collection = std::get_if<BlockModel::NamedPortCollection>(&entry); collection != nullptr) {
+            for (std::size_t index = 0UZ; index < collection->ports.size(); ++index) {
+                described.push_back(describePort(collection->ports[index], isInput, std::format("{}#{}", collection->name, index), collection->name, index));
+            }
+        } else {
+            described.push_back(describePort(std::get<DynamicPort>(entry), isInput, BlockModel::portName(entry), {}, 0UZ));
+        }
+    }
+    return described;
+}
+
 std::string commaSeparated(const std::vector<std::string>& names) {
     std::string joined;
     for (const std::string& name : names) {
@@ -157,8 +210,10 @@ std::expected<void, RuntimeError> checkPortExists(BlockModel& model, bool isInpu
 } // namespace
 
 struct RuntimeGraph::Impl {
-    std::shared_ptr<PluginLoader> loader; // declared first to outlive the blocks it made
-    std::unique_ptr<Graph>        graph;
+    std::shared_ptr<PluginLoader> loader;         // declared first to outlive the blocks it made
+    std::unique_ptr<Graph>        graph;          // set when this RuntimeGraph owns the graph
+    Graph*                        view = nullptr; // the graph in use, owned or not
+    std::shared_ptr<void>         ownerModel;     // the block that owns a viewed graph, for port export
 
     std::map<std::string, std::weak_ptr<BlockModel>, std::less<>> documentUniqueNames; // the `unique_name` of each top-level block fromYaml() read
 };
@@ -170,6 +225,7 @@ RuntimeGraph RuntimeGraph::adopt(std::unique_ptr<Graph> graph, std::shared_ptr<P
     auto impl    = std::make_unique<Impl>();
     impl->loader = loaderOrGlobal(std::move(loader));
     impl->graph  = std::move(graph);
+    impl->view   = impl->graph.get();
     return RuntimeGraph(std::move(impl));
 }
 
@@ -385,6 +441,17 @@ std::set<std::string> BlockHandle::writableMembers() const { return _model ? mod
 
 property_map BlockHandle::metaInformation() const { return _model ? modelOf(_model)->metaInformation() : property_map{}; }
 
+void BlockHandle::setMetaInformation(property_map information) {
+    if (!_model) {
+        return;
+    }
+    property_map& meta = modelOf(_model)->metaInformation();
+    if (const auto declared = meta.find(block::kAttributesMetaKey); declared != meta.end() && !information.contains(block::kAttributesMetaKey)) {
+        information.insert_or_assign(declared->first, std::move(declared->second));
+    }
+    meta = std::move(information);
+}
+
 std::vector<std::string> BlockHandle::inputPortNames() const { return _model ? portNamesOf(*modelOf(_model), true) : std::vector<std::string>{}; }
 
 std::vector<std::string> BlockHandle::outputPortNames() const { return _model ? portNamesOf(*modelOf(_model), false) : std::vector<std::string>{}; }
@@ -392,6 +459,7 @@ std::vector<std::string> BlockHandle::outputPortNames() const { return _model ? 
 RuntimeGraph::RuntimeGraph() : _impl(std::make_unique<Impl>()) {
     _impl->loader = loaderOrGlobal(nullptr);
     _impl->graph  = std::make_unique<Graph>(*_impl->loader);
+    _impl->view   = _impl->graph.get();
 }
 
 RuntimeGraph::RuntimeGraph(std::unique_ptr<Impl> impl) noexcept : _impl(std::move(impl)) {}
@@ -404,7 +472,7 @@ RuntimeGraph& RuntimeGraph::operator=(RuntimeGraph&&) noexcept = default;
 
 std::expected<BlockHandle, RuntimeError> RuntimeGraph::emplace(std::string_view type, std::string_view name, property_map parameters) {
     constexpr std::string_view where = "RuntimeGraph::emplace";
-    if (!_impl) {
+    if (!_impl || _impl->view == nullptr) {
         return std::unexpected(localError("graph handle is empty", where));
     }
     PluginLoader& loader = *_impl->loader;
@@ -426,7 +494,7 @@ std::expected<BlockHandle, RuntimeError> RuntimeGraph::emplace(std::string_view 
             return std::unexpected(localError(std::format("unknown block type '{}' -- the loader holds {} block types", type, loader.availableBlocks().size()), where));
         }
         std::ignore = model->setName(std::string(name)); // before addBlock, for init() to see the final name
-        _impl->graph->addBlock(model);
+        _impl->view->addBlock(model);
     } catch (const settings::RefusedSettings& refused) { // a constructor or init() refuses a parameter
         return std::unexpected(refusedError(refused.message, refused.rejected, refused.block, where));
     } catch (const gr::exception& error) {
@@ -439,7 +507,7 @@ std::expected<BlockHandle, RuntimeError> RuntimeGraph::emplace(std::string_view 
 
 std::expected<BlockHandle, RuntimeError> RuntimeGraph::add(std::shared_ptr<BlockModel> block, std::string_view name) {
     constexpr std::string_view where = "RuntimeGraph::add";
-    if (!_impl) {
+    if (!_impl || _impl->view == nullptr) {
         return std::unexpected(localError("graph handle is empty", where));
     }
     if (!block) {
@@ -452,7 +520,7 @@ std::expected<BlockHandle, RuntimeError> RuntimeGraph::add(std::shared_ptr<Block
         }
     }
     try {
-        _impl->graph->addBlock(block);
+        _impl->view->addBlock(block);
     } catch (const settings::RefusedSettings& refused) { // init() refuses a parameter
         return std::unexpected(refusedError(refused.message, refused.rejected, refused.block, where));
     } catch (const gr::exception& error) {
@@ -463,19 +531,91 @@ std::expected<BlockHandle, RuntimeError> RuntimeGraph::add(std::shared_ptr<Block
     return BlockHandle(std::shared_ptr<void>(std::move(block)), _impl->loader);
 }
 
+std::expected<BlockHandle, RuntimeError> RuntimeGraph::emplaceSubgraph(std::string_view name, property_map parameters) {
+    constexpr std::string_view where = "RuntimeGraph::emplaceSubgraph";
+    if (!_impl || _impl->view == nullptr) {
+        return std::unexpected(localError("graph handle is empty", where));
+    }
+    try {
+        auto                                                      wrapper = std::make_shared<GraphWrapper<Graph>>(Graph(*_impl->loader, std::move(parameters))); // the nested graph keeps this graph's loader
+        const std::expected<settings::Values, settings::Rejected> renamed = wrapper->setName(std::string(name));
+        if (const settings::Rejected refused = renamed ? settings::detail::failedKeys(*renamed) : renamed.error(); !refused.empty()) {
+            return std::unexpected(localError(std::format("the subgraph refuses the name '{}': {}", name, settings::describeRejected(refused)), where));
+        }
+        std::shared_ptr<BlockModel> model = wrapper;
+        _impl->view->addBlock(model);
+        return BlockHandle(std::shared_ptr<void>(std::move(model)), _impl->loader);
+    } catch (const gr::exception& error) { // the graph's settings or init() refuse a parameter
+        return std::unexpected(localError(error.message, where));
+    } catch (const std::exception& error) {
+        return std::unexpected(localError(error.what(), where));
+    }
+}
+
+std::expected<RuntimeGraph, RuntimeError> RuntimeGraph::interior(const BlockHandle& block) const {
+    constexpr std::string_view where = "RuntimeGraph::interior";
+    if (!block.valid()) {
+        return std::unexpected(localError("block handle is empty", where));
+    }
+    Graph* inner = modelOf(block._model)->graph(); // non-null exactly for a subgraph and a nested scheduler
+    if (inner == nullptr) {
+        return std::unexpected(localError(std::format("block '{}' is not a graph", block.uniqueName()), where));
+    }
+    auto impl        = std::make_unique<Impl>();
+    impl->loader     = block._loader != nullptr ? block._loader : loaderOrGlobal(nullptr);
+    impl->view       = inner;
+    impl->ownerModel = block._model;
+    return RuntimeGraph(std::move(impl));
+}
+
+std::expected<void, RuntimeError> RuntimeGraph::exportPort(const BlockHandle& innerBlock, bool isInput, std::string_view portName, std::string_view exportedName) {
+    constexpr std::string_view where = "RuntimeGraph::exportPort";
+    if (!_impl || !_impl->ownerModel || !innerBlock.valid()) {
+        return std::unexpected(localError("exportPort needs the view of a subgraph's interior", where));
+    }
+    const PortDirection direction = isInput ? PortDirection::INPUT : PortDirection::OUTPUT;
+    if (auto exported = modelOf(_impl->ownerModel)->exportPort(true, innerBlock.uniqueName(), direction, portName, exportedName); !exported) {
+        return std::unexpected(toRuntimeError(exported.error()));
+    }
+    return {};
+}
+
+std::expected<void, RuntimeError> RuntimeGraph::unexportPort(const BlockHandle& innerBlock, bool isInput, std::string_view portName) {
+    constexpr std::string_view where = "RuntimeGraph::unexportPort";
+    if (!_impl || !_impl->ownerModel || !innerBlock.valid()) {
+        return std::unexpected(localError("unexportPort needs the view of a subgraph's interior", where));
+    }
+    const PortDirection direction = isInput ? PortDirection::INPUT : PortDirection::OUTPUT;
+    if (auto unexported = modelOf(_impl->ownerModel)->exportPort(false, innerBlock.uniqueName(), direction, portName, {}); !unexported) {
+        return std::unexpected(toRuntimeError(unexported.error()));
+    }
+    return {};
+}
+
+std::expected<void, RuntimeError> RuntimeGraph::remove(const BlockHandle& block) {
+    constexpr std::string_view where = "RuntimeGraph::remove";
+    if (!_impl || _impl->view == nullptr || !block.valid()) {
+        return std::unexpected(localError("graph handle or block handle is empty", where));
+    }
+    if (auto removed = _impl->view->removeBlockByName(block.uniqueName()); !removed) {
+        return std::unexpected(toRuntimeError(removed.error()));
+    }
+    return {};
+}
+
 std::vector<BlockHandle> RuntimeGraph::blocks(Recursive recursive) const {
     std::vector<BlockHandle> handles;
-    if (!_impl) {
+    if (!_impl || _impl->view == nullptr) {
         return handles;
     }
     if (recursive == Recursive::No) {
-        handles.reserve(_impl->graph->blocks().size());
-        for (const std::shared_ptr<BlockModel>& block : _impl->graph->blocks()) {
+        handles.reserve(_impl->view->blocks().size());
+        for (const std::shared_ptr<BlockModel>& block : _impl->view->blocks()) {
             handles.push_back(BlockHandle(std::shared_ptr<void>(block), _impl->loader));
         }
         return handles;
     }
-    gr::graph::forEachBlock<block::Category::All>(*_impl->graph, [this, &handles](const std::shared_ptr<BlockModel>& block) { handles.push_back(BlockHandle(std::shared_ptr<void>(block), _impl->loader)); });
+    gr::graph::forEachBlock<block::Category::All>(*_impl->view, [this, &handles](const std::shared_ptr<BlockModel>& block) { handles.push_back(BlockHandle(std::shared_ptr<void>(block), _impl->loader)); });
     return handles;
 }
 
@@ -506,7 +646,7 @@ std::expected<BlockHandle, RuntimeError> RuntimeGraph::find(std::string_view nam
 std::expected<void, RuntimeError> RuntimeGraph::connect(const BlockHandle& sourceBlock, std::string_view sourcePort, //
     const BlockHandle& destinationBlock, std::string_view destinationPort, EdgeSpec edge) {
     constexpr std::string_view where = "RuntimeGraph::connect";
-    if (!_impl || !sourceBlock.valid() || !destinationBlock.valid()) {
+    if (!_impl || _impl->view == nullptr || !sourceBlock.valid() || !destinationBlock.valid()) {
         return std::unexpected(localError("graph handle or block handle is empty", where));
     }
     // Graph::connect only records the edge. A name that resolves to nothing would surface when the graph starts.
@@ -519,13 +659,39 @@ std::expected<void, RuntimeError> RuntimeGraph::connect(const BlockHandle& sourc
 
     EdgeParameters parameters;
     parameters.minBufferSize = edge.minBufferSize == 0UZ ? undefined_size : edge.minBufferSize;
-    auto connected           = _impl->graph->connect(modelPtrOf(sourceBlock._model), PortDefinition(std::string(sourcePort)), //
-                  modelPtrOf(destinationBlock._model), PortDefinition(std::string(destinationPort)), std::move(parameters));
+    parameters.weight        = edge.weight;
+    if (!edge.name.empty()) {
+        parameters.name = std::move(edge.name);
+    }
+    auto connected = _impl->view->connect(modelPtrOf(sourceBlock._model), PortDefinition(std::string(sourcePort)), //
+        modelPtrOf(destinationBlock._model), PortDefinition(std::string(destinationPort)), std::move(parameters));
     if (!connected) {
         return std::unexpected(toRuntimeError(connected.error()));
     }
     return {};
 }
+
+std::vector<RuntimeEdge> RuntimeGraph::edges() const {
+    std::vector<RuntimeEdge> listed;
+    if (!_impl || _impl->view == nullptr) {
+        return listed;
+    }
+    listed.reserve(_impl->view->edges().size());
+    for (const Edge& edge : _impl->view->edges()) {
+        listed.push_back(RuntimeEdge{
+            .sourceBlock      = BlockHandle(std::shared_ptr<void>(edge.sourceBlock()), _impl->loader),
+            .sourcePort       = portNameOf(*edge.sourceBlock(), false, edge.sourcePortDefinition()),
+            .destinationBlock = BlockHandle(std::shared_ptr<void>(edge.destinationBlock()), _impl->loader),
+            .destinationPort  = portNameOf(*edge.destinationBlock(), true, edge.destinationPortDefinition()),
+            .edge             = EdgeSpec{.minBufferSize = edge.minBufferSize(), .weight = edge.weight(), .name = std::string(edge.name())},
+        });
+    }
+    return listed;
+}
+
+std::vector<RuntimePort> RuntimeGraph::inputPorts(const BlockHandle& block) const { return block.valid() ? portsOf(*modelOf(block._model), true) : std::vector<RuntimePort>{}; }
+
+std::vector<RuntimePort> RuntimeGraph::outputPorts(const BlockHandle& block) const { return block.valid() ? portsOf(*modelOf(block._model), false) : std::vector<RuntimePort>{}; }
 
 std::expected<RuntimeGraph, RuntimeError> RuntimeGraph::fromYaml(std::shared_ptr<PluginLoader> loader, std::string_view document, const std::map<std::string, property_map, std::less<>>& overrides) {
     constexpr std::string_view where = "RuntimeGraph::fromYaml";
@@ -539,6 +705,7 @@ std::expected<RuntimeGraph, RuntimeError> RuntimeGraph::fromYaml(std::shared_ptr
         auto impl    = std::make_unique<Impl>();
         impl->loader = loaderOrGlobal(std::move(loader));
         impl->graph  = std::make_unique<Graph>(*impl->loader);
+        impl->view   = impl->graph.get();
 
         const detail::LoadedBlocks loaded = detail::loadGraphFromMap(*impl->loader, *impl->graph, *parsed, overrides);
         for (const auto& [uniqueName, block] : loaded.byUniqueName) {
@@ -568,8 +735,11 @@ Runtime::~Runtime() = default;
 
 std::expected<Runtime, RuntimeError> Runtime::create(RuntimeGraph&& graph, std::string_view type, property_map schedulerParameters) {
     constexpr std::string_view where = "Runtime::create";
-    if (!graph._impl) {
+    if (!graph._impl || graph._impl->view == nullptr) {
         return std::unexpected(localError("graph handle is empty", where));
+    }
+    if (!graph._impl->graph) {
+        return std::unexpected(localError("Runtime::create needs a graph this RuntimeGraph owns, not a view", where));
     }
     detail::registerShippedSchedulers();
     PluginLoader& loader = *graph._impl->loader;
@@ -735,6 +905,13 @@ void Runtime::stop() {
 
 bool Runtime::stopFor(std::chrono::nanoseconds timeout) { return _impl ? _impl->stopRun(timeout) : true; }
 
+void Runtime::wait() const {
+    if (_impl) {
+        std::unique_lock lock(_impl->runMutex);
+        _impl->runEnded.wait(lock, [this] { return !_impl->runInProgress(); });
+    }
+}
+
 bool Runtime::waitFor(std::chrono::nanoseconds timeout) const {
     if (!_impl) {
         return true;
@@ -755,6 +932,26 @@ std::expected<void, RuntimeError> Runtime::result() const {
 }
 
 Runtime::State Runtime::state() const noexcept { return _impl ? static_cast<State>(_impl->schedulerBlock->state()) : State::Idle; }
+
+std::expected<void, RuntimeError> Runtime::requestState(State newState) {
+    if (!_impl) {
+        return std::unexpected(localError("runtime handle is empty", "Runtime::requestState"));
+    }
+    if (auto changed = _impl->schedulerBlock->changeStateTo(static_cast<lifecycle::State>(newState)); !changed) {
+        return std::unexpected(toRuntimeError(changed.error()));
+    }
+    return {};
+}
+
+RuntimeGraph Runtime::graph() const {
+    auto impl = std::make_unique<RuntimeGraph::Impl>();
+    if (_impl) {
+        impl->loader     = _impl->loader;
+        impl->view       = _impl->schedulerBlock->graph();
+        impl->ownerModel = std::shared_ptr<void>(_impl->schedulerBlock);
+    }
+    return RuntimeGraph(std::move(impl));
+}
 
 std::vector<RuntimeEvent> Runtime::pollEvents(std::size_t maxEvents) {
     std::vector<RuntimeEvent> events;
@@ -817,6 +1014,24 @@ void Runtime::withScheduler(const std::function<void(SchedulerModel&)>& operatio
         throw std::logic_error("runtime has been moved from");
     }
     operation(*_impl->scheduler);
+}
+
+Runtime::QuiescenceGuard::QuiescenceGuard(std::shared_ptr<SchedulerModel> scheduler) noexcept : _scheduler(std::move(scheduler)) {}
+
+Runtime::QuiescenceGuard::QuiescenceGuard(QuiescenceGuard&& other) noexcept = default;
+
+Runtime::QuiescenceGuard::~QuiescenceGuard() {
+    if (_scheduler) {
+        _scheduler->releaseWorkQuiescence();
+    }
+}
+
+Runtime::QuiescenceGuard Runtime::quiesce() {
+    if (!_impl) {
+        return QuiescenceGuard(nullptr);
+    }
+    _impl->scheduler->requestWorkQuiescence();
+    return QuiescenceGuard(_impl->scheduler);
 }
 
 BlockHandle Runtime::scheduler() const { return _impl ? BlockHandle(std::shared_ptr<void>(_impl->schedulerBlock), _impl->loader, true) : BlockHandle{}; }
