@@ -320,6 +320,11 @@ if(GR_ENABLE_BLOCK_REGISTRY AND INTERNAL_ENABLE_BLOCK_PLUGINS)
   # qa_ErasedRuntime loads a graph document and a scheduler through a loader over the test plugin directory
   add_dependencies(qa_ErasedRuntime GoodBasePlugin good_math_plugin)
 
+  # PluginLoader::loadDirectories and loadPluginDirectories over the test plugins
+  add_app_test(qa_PluginDirectories)
+  target_include_directories(qa_PluginDirectories PRIVATE ${PROJECT_SOURCE_DIR}/tools)
+  add_dependencies(qa_PluginDirectories GoodBasePlugin good_math_plugin)
+
   add_app_test(qa_PluginRegistration)
   add_dependencies(
     qa_PluginRegistration

@@ -763,6 +763,8 @@ private:
     std::vector<std::string>                     _ordinaryLibraries;
     std::unordered_map<std::string, std::string> _failedPlugins;
     std::unordered_set<std::string>              _loadedPluginFiles;
+    std::unordered_set<std::string>              _searchedDirectories;
+    std::map<std::string, std::string>           _failedDirectories;
 
     /// per key and version, the first plugin that offered it
     std::map<std::string, std::map<block::Version, gr_plugin_base*>, std::less<>> _pluginForBlockName;
@@ -1017,18 +1019,44 @@ private:
     }
 
 public:
-    PluginLoader(BlockRegistry& registry, SchedulerRegistry& scheduler_registry, std::span<const std::string> paths) : _yamlRegistry(paths, registry), _registry(&registry), _schedulerRegistry(&scheduler_registry) {
-        for (const auto& pathStr : paths) {
-            const std::filesystem::path directory(pathStr);
-            if (!std::filesystem::is_directory(directory)) {
+    PluginLoader(BlockRegistry& registry, SchedulerRegistry& scheduler_registry, std::span<const std::string> paths) : _yamlRegistry({}, registry), _registry(&registry), _schedulerRegistry(&scheduler_registry) { loadDirectories(paths); }
+
+    /// Searches each directory for YAML block definitions and then for shared objects. A directory searched before, by
+    /// the constructor or an earlier call, is not searched again, and a file opened before is not opened again. A
+    /// directory the file system does not let the search read is recorded in failedDirectories(), and the search goes
+    /// on with the next one.
+    void loadDirectories(std::span<const std::string> paths) {
+        std::vector<std::string> unsearched;
+        for (const std::string& path : paths) {
+            if (_searchedDirectories.insert(path).second) {
+                unsearched.push_back(path);
+            }
+        }
+        _yamlRegistry.loadBlockDefinitions(unsearched, *_registry);
+
+        for (const auto& pathStr : unsearched) {
+            const std::filesystem::path        directory(pathStr);
+            std::error_code                    error;
+            const std::filesystem::file_status status = std::filesystem::status(directory, error);
+            if (status.type() == std::filesystem::file_type::not_found) {
+                continue;
+            }
+            if (error) {
+                _failedDirectories[pathStr] = error.message();
+                continue;
+            }
+            if (!std::filesystem::is_directory(status)) {
                 continue;
             }
 
-            for (const auto& file : std::filesystem::directory_iterator{directory}) {
-                const std::filesystem::path& path     = file.path();
-                const std::string            fileName = path.filename().string();
+            std::filesystem::directory_iterator entries(directory, error);
+            for (; !error && entries != std::filesystem::directory_iterator{}; entries.increment(error)) {
+                const std::filesystem::directory_entry& file     = *entries;
+                const std::filesystem::path&            path     = file.path();
+                const std::string                       fileName = path.filename().string();
 
-                if (!file.is_regular_file() || !std::ranges::contains(kLibraryExtensions, path.extension().string())) {
+                std::error_code typeError;
+                if (!file.is_regular_file(typeError) || !std::ranges::contains(kLibraryExtensions, path.extension().string())) {
                     if (std::ranges::any_of(kLibraryExtensions, [&fileName](std::string_view extension) { return fileName.contains(extension); })) {
                         _skippedFiles.push_back(path.string());
                     }
@@ -1115,6 +1143,9 @@ public:
                     }
                 }
             }
+            if (error) {
+                _failedDirectories[pathStr] = error.message();
+            }
         }
     }
 
@@ -1126,6 +1157,9 @@ public:
     /// the shared objects that registered blocks or schedulers, or offered a device listing, without being plugins
     /// the file each plugin was loaded from, and the block types it made available, in load order
     const std::vector<PluginFile>& pluginFiles() const { return _pluginFiles; }
+
+    /// the directories a search could not read, each with the file system's reason
+    const std::map<std::string, std::string>& failedDirectories() const { return _failedDirectories; }
 
     const std::vector<BlockLibrary>& blockLibraries() const { return _blockLibraries; }
 
@@ -1390,6 +1424,10 @@ private:
 
 public:
     PluginLoader(BlockRegistry& registry, SchedulerRegistry& scheduler_registry, std::span<const std::string> paths) : _yamlRegistry(paths, registry), _registry(&registry), _schedulerRegistry(&scheduler_registry) {}
+
+    /// Reads the YAML block definitions in each directory. This form opens no shared object, and it reads a directory
+    /// again each time the directory is named.
+    void loadDirectories(std::span<const std::string> paths) { _yamlRegistry.loadBlockDefinitions(paths, *_registry); }
 
     BlockRegistry&     registry() { return *_registry; }
     SchedulerRegistry& schedulerRegistry() { return *_schedulerRegistry; }

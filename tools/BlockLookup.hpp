@@ -6,8 +6,10 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <format>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -56,6 +58,48 @@ struct Directory {
     }
     add(installed, "installation");
     return directories;
+}
+
+/// The line that refuses `directory` before any search: a directory named on the command line that is not a directory.
+/// Nothing for every other directory.
+[[nodiscard]] inline std::optional<std::string> refusedBeforeSearch(const Directory& directory) {
+    if (directory.origin == "option" && !directory.present) {
+        return std::format("{} could not be searched; it is not a directory", directory.path);
+    }
+    return std::nullopt;
+}
+
+/**
+ * @brief Searches `directories` with `loader`, in order, and returns one line for each directory it refuses.
+ *
+ * A directory named on the command line that is not a directory is refused unsearched. A directory of any origin is
+ * refused when its search throws. In a build with the plugin system, a directory is also refused when the file system
+ * does not let the search list it. A directory from the environment or the installation that does not exist adds
+ * nothing and is not refused. Each line names the directory and the reason.
+ */
+[[nodiscard]] inline std::vector<std::string> loadPluginDirectories(PluginLoader& loader, std::span<const Directory> directories) {
+    std::vector<std::string> refused;
+    for (const Directory& directory : directories) {
+        if (std::optional<std::string> line = refusedBeforeSearch(directory); line.has_value()) {
+            refused.push_back(std::move(*line));
+            continue;
+        }
+        try {
+            loader.loadDirectories(std::span(std::addressof(directory.path), 1UZ));
+        } catch (const std::exception& error) {
+            refused.push_back(std::format("{} could not be searched: {}", directory.path, error.what()));
+            continue;
+        } catch (...) {
+            refused.push_back(std::format("{} could not be searched: the search threw an exception of unknown type", directory.path));
+            continue;
+        }
+#ifdef INTERNAL_ENABLE_BLOCK_PLUGINS
+        if (const auto unread = loader.failedDirectories().find(directory.path); unread != loader.failedDirectories().end()) {
+            refused.push_back(std::format("{} could not be searched: {}", directory.path, unread->second));
+        }
+#endif
+    }
+    return refused;
 }
 
 /// one output port of a block, as the block declares it
