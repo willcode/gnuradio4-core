@@ -249,6 +249,11 @@ public:
     [[nodiscard]] std::expected<void, RuntimeError> connect(const BlockHandle& sourceBlock, std::string_view sourcePort, //
         const BlockHandle& destinationBlock, std::string_view destinationPort, EdgeSpec edge = {});
 
+    /// Removes the edge between two ports, named as `edges()` lists them. A port name the block does not have is an
+    /// error.
+    [[nodiscard]] std::expected<void, RuntimeError> disconnect(const BlockHandle& sourceBlock, std::string_view sourcePort, //
+        const BlockHandle& destinationBlock, std::string_view destinationPort);
+
     /// The edges of this level of the graph. A subgraph's own edges are read through `interior()`.
     [[nodiscard]] std::vector<RuntimeEdge> edges() const;
 
@@ -261,6 +266,11 @@ public:
     [[nodiscard]] std::expected<void, RuntimeError> exportPort(const BlockHandle& innerBlock, bool isInput, std::string_view portName, std::string_view exportedName);
 
     [[nodiscard]] std::expected<void, RuntimeError> unexportPort(const BlockHandle& innerBlock, bool isInput, std::string_view portName);
+
+    /// The ports the subgraph exports, for the view `interior()` returned: block unique name, then the block's port
+    /// name, then a map holding `exportedName`. The view of a graph that is no subgraph's interior has none.
+    [[nodiscard]] property_map exportedInputPorts() const;
+    [[nodiscard]] property_map exportedOutputPorts() const;
 
     /// Loads a graph document as `gr::loadGrc` does, through `loader`, the process's loader when it is null.
     ///

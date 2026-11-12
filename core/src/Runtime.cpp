@@ -597,6 +597,10 @@ std::expected<void, RuntimeError> RuntimeGraph::unexportPort(const BlockHandle& 
     return {};
 }
 
+property_map RuntimeGraph::exportedInputPorts() const { return _impl && _impl->ownerModel ? modelOf(_impl->ownerModel)->exportedInputPorts() : property_map{}; }
+
+property_map RuntimeGraph::exportedOutputPorts() const { return _impl && _impl->ownerModel ? modelOf(_impl->ownerModel)->exportedOutputPorts() : property_map{}; }
+
 std::expected<void, RuntimeError> RuntimeGraph::remove(const BlockHandle& block) {
     constexpr std::string_view where = "RuntimeGraph::remove";
     if (!_impl || _impl->view == nullptr || !block.valid()) {
@@ -672,6 +676,24 @@ std::expected<void, RuntimeError> RuntimeGraph::connect(const BlockHandle& sourc
         modelPtrOf(destinationBlock._model), PortDefinition(std::string(destinationPort)), std::move(parameters));
     if (!connected) {
         return std::unexpected(toRuntimeError(connected.error()));
+    }
+    return {};
+}
+
+std::expected<void, RuntimeError> RuntimeGraph::disconnect(const BlockHandle& sourceBlock, std::string_view sourcePort, //
+    const BlockHandle& destinationBlock, std::string_view destinationPort) {
+    constexpr std::string_view where = "RuntimeGraph::disconnect";
+    if (!_impl || _impl->view == nullptr || !sourceBlock.valid() || !destinationBlock.valid()) {
+        return std::unexpected(localError("graph handle or block handle is empty", where));
+    }
+    if (auto found = checkPortExists(*modelOf(sourceBlock._model), false, sourcePort, where); !found) {
+        return found;
+    }
+    if (auto found = checkPortExists(*modelOf(destinationBlock._model), true, destinationPort, where); !found) {
+        return found;
+    }
+    if (auto removed = _impl->view->removeEdgeBySourcePort(sourceBlock.uniqueName(), sourcePort, destinationBlock.uniqueName(), destinationPort); !removed) {
+        return std::unexpected(toRuntimeError(removed.error()));
     }
     return {};
 }

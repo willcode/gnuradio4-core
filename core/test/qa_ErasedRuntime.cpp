@@ -2087,12 +2087,16 @@ const boost::ut::suite<"graph structure"> graphStructureTests = [] {
 
         expect(inner->exportPort(*scale, false, "out", "exported").has_value());
         expect(subgraph->outputPortNames() == std::vector<std::string>{"exported"});
+        expect(!inner->exportedOutputPorts().empty()) << "the interior lists the port it exports";
+        expect(inner->exportedInputPorts().empty());
+        expect(graph.exportedOutputPorts().empty()) << "a graph that is no subgraph's interior exports none";
         auto sink = graph.emplace("qa::RecordingSink", "unexport-sink");
         expect(fatal(sink.has_value()));
         expect(graph.connect(*subgraph, "exported", *sink, "in").has_value());
 
         expect(inner->unexportPort(*scale, false, "out").has_value());
         expect(subgraph->outputPortNames().empty());
+        expect(inner->exportedOutputPorts().empty());
         expect(!graph.interior(*sink).has_value()) << "a block that is no graph opened as one";
         expect(!graph.exportPort(*scale, false, "out", "again").has_value()) << "exportPort() on a graph that is no subgraph's interior";
     };
@@ -2184,15 +2188,17 @@ const boost::ut::suite<"graph structure"> graphStructureTests = [] {
         auto                 source = graph.emplace("qa::RampSource", "source", {{"n_samples", kSamples}, {"tag_every", gr::Size_t{0U}}});
         auto                 sum    = graph.emplace("qa::SumInputs", "sum", {{"n_inputs", gr::Size_t{2U}}});
         auto                 sink   = graph.emplace("qa::RecordingSink", "edges-sink");
-        expect(fatal(source.has_value() && sum.has_value() && sink.has_value()));
+        auto                 tap    = graph.emplace("qa::RecordingSink", "edges-tap");
+        expect(fatal(source.has_value() && sum.has_value() && sink.has_value() && tap.has_value()));
 
         const EdgeSpec explicitSpec{.minBufferSize = 8192UZ, .weight = 7, .name = "explicit"};
         expect(graph.connect(*source, "out", *sum, "in#1", explicitSpec).has_value());
         expect(graph.connect(*source, "out", *sum, "in#0").has_value());
         expect(graph.connect(*sum, "out", *sink, "in").has_value());
+        expect(graph.connect(*source, "out", *tap, "in").has_value());
 
         const std::vector<RuntimeEdge> edges = graph.edges();
-        expect(eq(edges.size(), 3UZ));
+        expect(eq(edges.size(), 4UZ));
         const std::optional<RuntimeEdge> withSpec = edgeInto(edges, sum->uniqueName(), "in#1");
         expect(fatal(withSpec.has_value())) << "a collection element's edge is listed by the element's name";
         expect(eq(withSpec->sourceBlock.uniqueName(), source->uniqueName()));
@@ -2206,6 +2212,17 @@ const boost::ut::suite<"graph structure"> graphStructureTests = [] {
         expect(eq(withoutSpec->edge.weight, 0));
         expect(eq(withoutSpec->edge.name, std::string("unnamed edge")));
         expect(gt(withoutSpec->edge.minBufferSize, 0UZ)) << "an edge given no size reports the size the framework chose";
+
+        // a block whose input no edge feeds never finishes, so the tap leaves the graph before the run
+        const std::optional<RuntimeEdge> toTap = edgeInto(edges, tap->uniqueName(), "in");
+        expect(fatal(toTap.has_value()));
+        const auto disconnected = graph.disconnect(toTap->sourceBlock, toTap->sourcePort, toTap->destinationBlock, toTap->destinationPort);
+        expect(fatal(disconnected.has_value())) << messageOf(disconnected);
+        expect(!edgeInto(graph.edges(), tap->uniqueName(), "in").has_value()) << "a disconnected edge is not listed";
+        expect(eq(graph.edges().size(), 3UZ));
+        expect(!graph.disconnect(*source, "nowhere", *sum, "in#0").has_value()) << "a port name the block does not have is refused";
+        expect(eq(graph.edges().size(), 3UZ)) << "and removes no edge";
+        expect(fatal(graph.remove(*tap).has_value()));
 
         auto runtime = Runtime::create(std::move(graph));
         expect(fatal(runtime.has_value())) << messageOf(runtime);
