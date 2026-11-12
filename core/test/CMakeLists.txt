@@ -395,6 +395,8 @@ if(GR_ENABLE_BLOCK_REGISTRY AND INTERNAL_ENABLE_BLOCK_PLUGINS)
     device_listing_library
     device_listing_plugin
     device_listing_duplicate_library
+    device_listing_duplicate_plugin
+    good_math_plugin
     device_listing_stale_library
     device_listing_stale_plugin
     device_listing_foreign_scheduler_plugin)

@@ -44,33 +44,56 @@ struct DeviceListing {
  * @brief The device listings of a program and the libraries it loads, at most one per family word.
  *
  * A program and its block libraries register into `globalDeviceListingRegistry()`, usually from a static initializer.
- * The first registration of a family word holds it. A listing states no version, and the family word alone is the key.
- * A file the plugin loader refuses leaves no listing behind. The registry takes no lock. A program does not call
+ * The first registration of a family word holds it. The same function offered again under that word adds nothing.
+ * Another function under that word is refused and recorded in `refused()`. A listing states no version, and the family
+ * word alone is the key. A file the plugin loader refuses leaves no listing behind. The registry takes no lock. A program does not call
  * `add()` or load a library while another thread calls `listDevices()`.
  */
 class DeviceListingRegistry {
-    // `add()` is inline. Each library writes `_listings` and `_nOffered` through its own copy of it. The host and every
-    // library it loads therefore share the layout of this registry and of `DeviceListing`, which carries no version. A
-    // host cannot load a library built against another layout of either.
+public:
+    /// A registration refused because an earlier registration holds its family word.
+    struct Refusal {
+        std::string                 family;
+        DeviceListing::ListFunction refused = nullptr; ///< the function the refused registration offered
+        DeviceListing::ListFunction holder  = nullptr; ///< the function of the registration that holds the word
+    };
+
+private:
+    // `add()` is inline. Each library writes `_listings`, `_nOffered` and `_refused` through its own copy of it. The host
+    // and every library it loads therefore share the layout of this registry and of `DeviceListing`, which carries no
+    // version. `_refused` is the last member. A library built against a registry without it writes the other two members
+    // at the offsets the host reads.
     std::vector<DeviceListing> _listings;
     std::size_t                _nOffered = 0UZ; // every listing offered to add(), held or not
+    std::vector<Refusal>       _refused;
 
     friend class PluginLoader;
 
 public:
     /// Holds `listing` under its family word. Returns false, and holds nothing, when the word is empty, a registration
-    /// holds the word or the listing carries no function.
+    /// holds the word or the listing carries no function. Another function offered under a held word is recorded in
+    /// `refused()`; the same function again is not.
     bool add(DeviceListing listing) {
         ++_nOffered;
-        if (listing.family.empty() || listing.listUnits == nullptr || std::ranges::contains(_listings, listing.family, &DeviceListing::family)) {
+        if (listing.family.empty() || listing.listUnits == nullptr) {
             return false;
         }
-        _listings.push_back(std::move(listing));
-        return true;
+        const auto held = std::ranges::find(_listings, listing.family, &DeviceListing::family);
+        if (held == _listings.end()) {
+            _listings.push_back(std::move(listing));
+            return true;
+        }
+        if (held->listUnits != listing.listUnits) {
+            _refused.push_back({.family = held->family, .refused = listing.listUnits, .holder = held->listUnits});
+        }
+        return false;
     }
 
     /// the listings held, in the order they were registered
     [[nodiscard]] const std::vector<DeviceListing>& listings() const noexcept { return _listings; }
+
+    /// every registration this registry refused, in the order they were offered
+    [[nodiscard]] const std::vector<Refusal>& refused() const noexcept { return _refused; }
 };
 
 /// The registry a program and the libraries it loads register their device listings into.

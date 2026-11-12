@@ -2153,7 +2153,7 @@ void reportSchedulers(Context& context, const Options& options) {
     return "no direction";
 }
 
-void writeDevicesAsJson(const gr::DeviceList& list) {
+void writeDevicesAsJson(const gr::DeviceList& list, const std::vector<gr::RefusedDeviceListing>& refused) {
     JsonWriter json;
     json.beginObject();
     json.count("schema", 2UZ);
@@ -2181,16 +2181,34 @@ void writeDevicesAsJson(const gr::DeviceList& list) {
         json.endObject();
     }
     json.endArray();
+    json.key("refused");
+    json.beginArray();
+    for (const gr::RefusedDeviceListing& refusal : refused) {
+        json.beginObject();
+        json.member("family", refusal.family);
+        json.member("file", refusal.file);
+        json.member("holder", refusal.holder);
+        json.endObject();
+    }
+    json.endArray();
     json.endObject();
     std::println("{}", json.text);
 }
 
 // Each family under its word: the directions of its blocks as its held listing states them and whether that listing
-// opens a unit, then the selector and the label of each unit it listed, or why it listed none.
+// opens a unit, then the selector and the label of each unit it listed, or why it listed none. The refused listings
+// follow.
 void reportDevices(const Context& context, const Options& options) {
     const gr::DeviceList list = context.loader.listDevices(options.allowOpen ? gr::Opening::Allowed : gr::Opening::Avoided);
+#ifdef INTERNAL_ENABLE_BLOCK_PLUGINS
+    const std::vector<gr::RefusedDeviceListing> refused = context.loader.refusedDeviceListings();
+    const std::vector<gr::DeviceListing>        held    = context.loader.deviceListings();
+#else
+    const std::vector<gr::RefusedDeviceListing> refused;
+    const std::vector<gr::DeviceListing>&       held = gr::globalDeviceListingRegistry().listings();
+#endif
     if (options.form == Form::Json) {
-        writeDevicesAsJson(list);
+        writeDevicesAsJson(list, refused);
         return;
     }
 
@@ -2199,9 +2217,8 @@ void reportDevices(const Context& context, const Options& options) {
         std::vector<std::pair<std::string, std::string>> units; // each unit's selector and label
         std::string                                      reason;
     };
-    std::vector<FamilyReport>             families;
-    bool                                  leftOutForOpening = false;
-    const std::vector<gr::DeviceListing>& held              = gr::globalDeviceListingRegistry().listings();
+    std::vector<FamilyReport> families;
+    bool                      leftOutForOpening = false;
     for (const gr::ListedFamily& family : list.families) {
         std::vector<std::pair<std::string, std::string>> units;
         std::string                                      traits;
@@ -2220,6 +2237,11 @@ void reportDevices(const Context& context, const Options& options) {
         families.push_back({.heading = traits.empty() ? family.family : std::format("{} ({})", family.family, traits), .units = std::move(units), .reason = family.reason.empty() ? std::string{} : std::format("{}: {}", family.listed ? "listed" : "not listed", family.reason)});
         leftOutForOpening = leftOutForOpening || (family.opens && !family.listed && !options.allowOpen);
     }
+    std::vector<std::string> refusals;
+    refusals.reserve(refused.size());
+    for (const gr::RefusedDeviceListing& refusal : refused) {
+        refusals.push_back(std::format("{} from {}, held by {}", refusal.family, refusal.file, refusal.holder.empty() ? "an unnamed file" : refusal.holder));
+    }
     constexpr std::string_view kNoFamily  = "no device family is registered";
     constexpr std::string_view kAllowOpen = "A family whose listing opens a unit is asked with --allow-open.";
 
@@ -2235,6 +2257,15 @@ void reportDevices(const Context& context, const Options& options) {
         }
         if (leftOutForOpening) {
             document.paragraph(kAllowOpen);
+        }
+        if (!refusals.empty()) {
+            document.heading(2UZ, "Refused listings", document.anchor("refused listings"));
+            std::vector<std::string> items;
+            items.reserve(refusals.size());
+            for (const std::string& refusal : refusals) {
+                items.push_back(document.text(refusal));
+            }
+            document.rawBullets(items);
         }
         std::print("{}", document.finish());
         return;
@@ -2256,6 +2287,13 @@ void reportDevices(const Context& context, const Options& options) {
     if (leftOutForOpening) {
         std::print("\n");
         std::println("{}", kAllowOpen);
+    }
+    if (!refusals.empty()) {
+        std::print("\n");
+        std::println("refused listings");
+        for (const std::string& refusal : refusals) {
+            printWrapped("  ", "    ", refusal);
+        }
     }
 }
 

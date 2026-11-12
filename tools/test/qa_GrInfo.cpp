@@ -994,6 +994,32 @@ const boost::ut::suite<"GrInfo"> grInfoTests = [] {
         }
     };
 
+    "a family word two files register is listed once, and the file searched second is named as refused"_test = [] {
+        const std::string first   = fromEnvironment("GR_TOOLS_TEST_DEVICE_LISTING");
+        const std::string second  = fromEnvironment("GR_TOOLS_TEST_DEVICE_LISTING_DUPLICATE");
+        const Result      devices = run({"devices", "--plugin-dir", first, "--plugin-dir", second});
+        expect(eq(devices.exitCode, 0)) << devices.output;
+        expect(hasFact(devices.output, "fakeplugin:index=0", "Fake plugin unit")) << "the first registration answers" << devices.output;
+        expect(!devices.output.contains("DUPLICATE")) << devices.output;
+        expect(hasFact(devices.output, "fakeowned:index=0", "Own unit")) << "a family a plugin keeps in its own registry" << devices.output;
+        expect(devices.output.contains("\nrefused listings\n")) << devices.output;
+        expect(devices.output.contains("device_listing_duplicate_plugin")) << devices.output;
+        expect(devices.output.contains("device_listing_duplicate_library")) << devices.output;
+
+        const Result json = run({"devices", "--json", "--plugin-dir", first, "--plugin-dir", second}, Streams::standardOutput);
+        expect(eq(json.exitCode, 0)) << json.output;
+        const std::string_view refusal = enclosingJsonObject(json.output, "device_listing_duplicate_plugin");
+        expect(refusal.contains("\"family\": \"fakeplugin\"")) << json.output;
+        const std::size_t holder = refusal.find("\"holder\": ");
+        expect(holder != std::string_view::npos && refusal.substr(holder).contains("device_listing_plugin")) << json.output;
+
+        const Result none = run(overDeviceListings({"devices", "--json"}), Streams::standardOutput);
+        expect(none.output.contains("\"refused\": []")) << "a run without a repeated word refuses none" << none.output;
+
+        const Result markdown = run({"devices", "--markdown", "--plugin-dir", first, "--plugin-dir", second}, Streams::standardOutput);
+        expect(markdown.output.contains("\n## Refused listings\n")) << markdown.output;
+    };
+
     "no line of the device report is wider than a terminal"_test = [] {
         for (const std::vector<std::string>& arguments : {std::vector<std::string>{"devices"}, {"devices", "--allow-open"}}) {
             const Result report = run(overDeviceListings(arguments));

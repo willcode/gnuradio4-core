@@ -139,7 +139,8 @@ if(TARGET grinfo)
                "GR_TOOLS_TEST_PLUGIN_ABI=${CMAKE_BINARY_DIR}/core/test/plugin_abi"
                "GR_TOOLS_TEST_ORDINARY_LIBRARY=${CMAKE_BINARY_DIR}/core/test/ordinary_library"
                "GR_TOOLS_TEST_DOC_PROBE_LIBRARY=${CMAKE_BINARY_DIR}/core/test/doc_probe_library"
-               "GR_TOOLS_TEST_DEVICE_LISTING=${CMAKE_BINARY_DIR}/core/test/device_listing")
+               "GR_TOOLS_TEST_DEVICE_LISTING=${CMAKE_BINARY_DIR}/core/test/device_listing"
+               "GR_TOOLS_TEST_DEVICE_LISTING_DUPLICATE=${CMAKE_BINARY_DIR}/core/test/device_listing_duplicate")
     add_dependencies(
       qa_GrInfo
       GoodBasePlugin
@@ -158,6 +159,11 @@ if(TARGET grinfo)
       ordinary_library
       entry_point_only_plugin)
     # the device cases read a block library and a plugin that register device listings of invented units
-    add_dependencies(qa_GrInfo device_listing_library device_listing_plugin)
+    add_dependencies(
+      qa_GrInfo
+      device_listing_library
+      device_listing_plugin
+      device_listing_duplicate_library
+      device_listing_duplicate_plugin)
   endif()
 endif()

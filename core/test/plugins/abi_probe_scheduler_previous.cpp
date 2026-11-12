@@ -13,6 +13,7 @@ struct PreviousSchedulerPlugin final : gr_plugin_base {
     std::unique_ptr<gr::BlockModel>     createPinnedBlock(std::string_view, gr::block::Version, const gr::property_map&) override { return {}; }
     std::optional<gr::property_map>     blockAttributes(std::string_view, gr::block::Version) const override { return std::nullopt; }
     gr::property_map                    blockVocabulary() const override { return {}; }
+    std::vector<gr::DeviceListing>      deviceListings() const override { return {}; }
 };
 } // namespace
 

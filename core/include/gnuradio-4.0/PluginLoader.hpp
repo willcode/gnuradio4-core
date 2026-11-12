@@ -87,6 +87,19 @@ struct RefusedRegistration {
     std::string    holder; ///< the file of the registration that holds the key at that version, empty where the linker names none
 };
 
+/**
+ * @brief A device listing a file offered while an earlier listing in the search order holds its family word.
+ *
+ * The search order is the process's device listing registry, which holds the program's own listings and then the block
+ * libraries' in the order they loaded, then the plugins' in the order they loaded. The first listing of a family word
+ * in that order holds it, and a refused listing is not an error.
+ */
+struct RefusedDeviceListing {
+    std::string family;
+    std::string file;   ///< the file that offered the refused listing
+    std::string holder; ///< the file of the listing that holds the family word, empty where the linker names none
+};
+
 namespace detail {
 
 using gr::pmt::yaml::ParseError;
@@ -731,7 +744,8 @@ public:
         std::string              file;
         std::size_t              nBlockRegistrations     = 0UZ;
         std::size_t              nSchedulerRegistrations = 0UZ;
-        std::vector<std::string> blockTypes{}; ///< the keys it added to the block registries, sorted
+        std::vector<std::string> blockTypes{};          ///< the keys it added to the block registries, sorted
+        std::size_t              nDeviceListings = 0UZ; ///< the family words it added to the device listing registry
     };
 
     /// A shared object that loaded as a plugin.
@@ -756,6 +770,8 @@ private:
 
     /// the refusals the registries recorded while a file loaded, each with that file
     std::vector<RefusedRegistration> _registryRefusals;
+    /// the device listing refusals the process's registry recorded while a file loaded, each with that file
+    std::vector<RefusedDeviceListing> _deviceListingRefusals;
 
     BlockRegistry*     _registry;
     SchedulerRegistry* _schedulerRegistry;
@@ -831,16 +847,16 @@ private:
     }
 
     /// how many refusals each registry a load can reach holds: this loader's block and scheduler registries, then the
-    /// process-wide pair where they differ from them
-    [[nodiscard]] std::array<std::size_t, 4UZ> refusalMarks() const {
+    /// process-wide pair where they differ from them, then the process's device listing registry
+    [[nodiscard]] std::array<std::size_t, 5UZ> refusalMarks() const {
         const BlockRegistry&     globalBlocks     = gr::globalBlockRegistry();
         const SchedulerRegistry& globalSchedulers = gr::globalSchedulerRegistry();
-        return {_registry->refused().size(), _schedulerRegistry->refused().size(), &globalBlocks != _registry ? globalBlocks.refused().size() : 0UZ, &globalSchedulers != _schedulerRegistry ? globalSchedulers.refused().size() : 0UZ};
+        return {_registry->refused().size(), _schedulerRegistry->refused().size(), &globalBlocks != _registry ? globalBlocks.refused().size() : 0UZ, &globalSchedulers != _schedulerRegistry ? globalSchedulers.refused().size() : 0UZ, gr::globalDeviceListingRegistry().refused().size()};
     }
 
     /// records as `file`'s each refusal the registries made after `marks`, and returns how many there were
-    std::size_t recordRefusals(const std::array<std::size_t, 4UZ>& marks, const std::string& file) {
-        const std::size_t before = _registryRefusals.size();
+    std::size_t recordRefusals(const std::array<std::size_t, 5UZ>& marks, const std::string& file) {
+        const std::size_t before = _registryRefusals.size() + _deviceListingRefusals.size();
         const auto        record = [this, &file](const auto& registry, std::size_t from) {
             const auto& refused = registry.refused();
             for (std::size_t i = from; i < refused.size(); ++i) {
@@ -855,7 +871,11 @@ private:
         if (const SchedulerRegistry& global = gr::globalSchedulerRegistry(); &global != _schedulerRegistry) {
             record(global, marks[3UZ]);
         }
-        return _registryRefusals.size() - before;
+        const auto& listingRefusals = gr::globalDeviceListingRegistry().refused();
+        for (std::size_t i = marks[4UZ]; i < listingRefusals.size(); ++i) {
+            _deviceListingRefusals.push_back({.family = listingRefusals[i].family, .file = file, .holder = fileHolding(std::bit_cast<const void*>(listingRefusals[i].holder))});
+        }
+        return _registryRefusals.size() + _deviceListingRefusals.size() - before;
     }
 
     gr_plugin_base* pluginForSchedulerName(std::string_view name) const { //
@@ -869,7 +889,7 @@ private:
      * `restore(true)` files each of those entries after the earlier ones, so an earlier registration of a key at a
      * version holds it and the file's is refused. `restore(false)` drops those entries, and a file the loader refuses
      * offers none of them. The device listings stay in place, because an earlier listing holds its family word against
-     * the file's. `restore(false)` drops the listings the file added.
+     * the file's. `restore(false)` drops the listings and the refusals the file added.
      */
     class SetAsideRegistrations {
         std::vector<std::pair<BlockRegistry*, BlockRegistry::Entries>>         _blocks;
@@ -877,10 +897,11 @@ private:
         DeviceListingRegistry&                                                 _deviceListings;
         std::size_t                                                            _nListingsBefore;
         std::size_t                                                            _nOfferedBefore;
+        std::size_t                                                            _nRefusedBefore;
         bool                                                                   _restored = false;
 
     public:
-        SetAsideRegistrations(const std::vector<BlockRegistry*>& blockRegistries, const std::vector<SchedulerRegistry*>& schedulerRegistries, DeviceListingRegistry& deviceListings) : _deviceListings(deviceListings), _nListingsBefore(deviceListings._listings.size()), _nOfferedBefore(deviceListings._nOffered) {
+        SetAsideRegistrations(const std::vector<BlockRegistry*>& blockRegistries, const std::vector<SchedulerRegistry*>& schedulerRegistries, DeviceListingRegistry& deviceListings) : _deviceListings(deviceListings), _nListingsBefore(deviceListings._listings.size()), _nOfferedBefore(deviceListings._nOffered), _nRefusedBefore(deviceListings._refused.size()) {
             for (BlockRegistry* registry : blockRegistries) {
                 _blocks.emplace_back(registry, registry->takeEntries());
             }
@@ -937,6 +958,9 @@ private:
             if (!keepRegistered && _deviceListings._listings.size() > _nListingsBefore) {
                 _deviceListings._listings.resize(_nListingsBefore);
             }
+            if (!keepRegistered && _deviceListings._refused.size() > _nRefusedBefore) {
+                _deviceListings._refused.resize(_nRefusedBefore);
+            }
         }
     };
 
@@ -962,6 +986,23 @@ private:
             schedulerGeneration += registry->generation();
         }
         return {blockGeneration, schedulerGeneration};
+    }
+
+    /// the device listing that holds each family word in the search order, with the file it came from: the process's
+    /// registry first, then the plugins' own in the order they loaded
+    [[nodiscard]] std::vector<std::pair<DeviceListing, std::string>> heldDeviceListings() const {
+        std::vector<std::pair<DeviceListing, std::string>> held;
+        for (const DeviceListing& listing : gr::globalDeviceListingRegistry().listings()) {
+            held.emplace_back(listing, fileHolding(std::bit_cast<const void*>(listing.listUnits)));
+        }
+        for (std::size_t i = 0UZ; i < _pluginHandlers.size(); ++i) {
+            for (DeviceListing& listing : _pluginHandlers[i]->deviceListings()) {
+                if (std::ranges::none_of(held, [&listing](const auto& entry) { return entry.first.family == listing.family; })) {
+                    held.emplace_back(std::move(listing), _pluginFiles[i].file);
+                }
+            }
+        }
+        return held;
     }
 
     /// the keys of the block registries a load can reach, sorted and without repeats
@@ -1002,7 +1043,8 @@ public:
 
                 const auto [blockGenerationBefore, schedulerGenerationBefore] = registryGenerations();
                 const std::vector<std::string>     keysBefore                 = registryKeys();
-                const std::array<std::size_t, 4UZ> refusalsBefore             = refusalMarks();
+                const std::array<std::size_t, 5UZ> refusalsBefore             = refusalMarks();
+                const std::size_t                  nListingsBefore            = gr::globalDeviceListingRegistry().listings().size();
                 SetAsideRegistrations              registrations(reachableRegistries(_registry, gr::globalBlockRegistry()), reachableRegistries(_schedulerRegistry, gr::globalSchedulerRegistry()), gr::globalDeviceListingRegistry());
 
                 if (PluginHandler handler(fileString); handler) {
@@ -1062,7 +1104,7 @@ public:
                             const auto [blockGenerationKept, schedulerGenerationKept] = registryGenerations();
                             std::vector<std::string> added;
                             std::ranges::set_difference(registryKeys(), keysBefore, std::back_inserter(added));
-                            _blockLibraries.push_back({.file = fileString, .nBlockRegistrations = blockGenerationKept - blockGenerationAfter, .nSchedulerRegistrations = schedulerGenerationKept - schedulerGenerationAfter, .blockTypes = std::move(added)});
+                            _blockLibraries.push_back({.file = fileString, .nBlockRegistrations = blockGenerationKept - blockGenerationAfter, .nSchedulerRegistrations = schedulerGenerationKept - schedulerGenerationAfter, .blockTypes = std::move(added), .nDeviceListings = gr::globalDeviceListingRegistry().listings().size() - nListingsBefore});
                         }
                     } else if (handler.isLoaded() && !handler.hasPluginEntryPoint()) {
                         handler.keepMapped();
@@ -1118,6 +1160,44 @@ public:
         for (const auto& [name, file] : _yamlRegistry.offeredDefinitions()) {
             if (std::string holder = holderFile(name, block::kDefaultVersion); holder != file) {
                 refused.push_back({.key = name, .version = block::kDefaultVersion, .file = file, .holder = std::move(holder)});
+            }
+        }
+        return refused;
+    }
+
+    /**
+     * @brief The attached units of every device family the program and the loaded files register, and a report of
+     * every family.
+     *
+     * The listing that holds a family word answers for it (`RefusedDeviceListing` states the order). With
+     * `Opening::Avoided` a family whose listing opens a unit is not asked, and its report says so. A family whose
+     * listing throws is reported as not listed, with the exception's message as the reason. A plugin that registers no
+     * listing adds nothing.
+     */
+    [[nodiscard]] DeviceList listDevices(Opening opening = Opening::Avoided) const { return detail::listDevices(deviceListings(), opening); }
+
+    /// the device listing that holds each family word, whichever file registered it
+    [[nodiscard]] std::vector<DeviceListing> deviceListings() const {
+        std::vector<DeviceListing> listings;
+        for (std::pair<DeviceListing, std::string>& held : heldDeviceListings()) {
+            listings.push_back(std::move(held.first));
+        }
+        return listings;
+    }
+
+    /// Every device listing a loaded file offered under a family word an earlier listing holds: the block libraries'
+    /// and the plugins' that registered into the process's registry first, in the order they loaded, then the listings
+    /// the plugins keep in their own registries.
+    [[nodiscard]] std::vector<RefusedDeviceListing> refusedDeviceListings() const {
+        std::vector<RefusedDeviceListing>                        refused = _deviceListingRefusals;
+        const std::vector<std::pair<DeviceListing, std::string>> held    = heldDeviceListings();
+        for (std::size_t i = 0UZ; i < _pluginHandlers.size(); ++i) {
+            const std::string& file = _pluginFiles[i].file;
+            for (const DeviceListing& listing : _pluginHandlers[i]->deviceListings()) {
+                const auto holder = std::ranges::find(held, listing.family, [](const auto& entry) -> const std::string& { return entry.first.family; });
+                if (holder != held.end() && holder->second != file) {
+                    refused.push_back({.family = listing.family, .file = file, .holder = holder->second});
+                }
             }
         }
         return refused;
@@ -1286,10 +1366,6 @@ public:
     /// how many assets the definition roots named that did not register: unreadable, not
     /// deserializable, or carrying no block_type. Each was reported as it was skipped.
     [[nodiscard]] std::size_t nSkippedAssets() const noexcept { return _yamlRegistry.nSkippedAssets(); }
-
-    /// the attached units of every device family registered in the process, and a report of each family; with
-    /// Opening::Avoided a family whose listing opens a unit is not asked
-    [[nodiscard]] DeviceList listDevices(Opening opening = Opening::Avoided) const { return detail::listDevices(gr::globalDeviceListingRegistry().listings(), opening); }
 };
 #else
 // PluginLoader on WASM is just a wrapper on BlockRegistry to provide the

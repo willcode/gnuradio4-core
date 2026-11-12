@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -35,6 +36,14 @@ using namespace gr;
     return loader;
 }
 
+// a loader over the directory with the duplicate registrations, made once the shared loader holds the first ones: a
+// file's static initializers run once in a process
+[[nodiscard]] const PluginLoader& duplicateLoader() {
+    std::ignore = listingLoader();
+    static const PluginLoader loader(gr::globalBlockRegistry(), gr::globalSchedulerRegistry(), std::vector<std::string>{duplicateDirectory()});
+    return loader;
+}
+
 [[nodiscard]] const ListedFamily* familyNamed(const DeviceList& list, std::string_view family) {
     const auto found = std::ranges::find(list.families, family, &ListedFamily::family);
     return found == list.families.end() ? nullptr : std::addressof(*found);
@@ -44,6 +53,18 @@ using namespace gr;
     std::vector<ListedUnit> units;
     std::ranges::copy_if(list.units, std::back_inserter(units), [family](const ListedUnit& unit) { return unit.family == family; });
     return units;
+}
+
+[[nodiscard]] const RefusedDeviceListing* refusalOf(const std::vector<RefusedDeviceListing>& refused, std::string_view family) {
+    const auto found = std::ranges::find(refused, family, &RefusedDeviceListing::family);
+    return found == refused.end() ? nullptr : std::addressof(*found);
+}
+
+// whether `file` names the library `target` in the fixture directory `directory`; the platform sets the prefix, the
+// extension and the separator
+[[nodiscard]] bool isFixtureLibrary(const std::string& file, std::string_view directory, std::string_view target) {
+    const std::filesystem::path path(file);
+    return path.parent_path().filename() == directory && path.stem().string().ends_with(target);
 }
 
 [[nodiscard]] bool holds(std::string_view family) { return std::ranges::contains(gr::globalDeviceListingRegistry().listings(), family, &DeviceListing::family); }
@@ -62,9 +83,15 @@ const boost::ut::suite<"DeviceListing"> deviceListingTests = [] {
         DeviceListingRegistry registry;
         expect(registry.add({.family = "fake", .opens = false, .receive = true, .transmit = false, .listUnits = firstUnits}));
         expect(!registry.add({.family = "fake", .opens = false, .receive = true, .transmit = false, .listUnits = firstUnits})) << "the same function again";
+        expect(that % registry.refused().empty()) << "the same function again is not refused";
         expect(!registry.add({.family = "fake", .opens = true, .receive = false, .transmit = true, .listUnits = secondUnits})) << "another function under the word";
+        expect(fatal(eq(registry.refused().size(), 1UZ)));
+        expect(eq(registry.refused().front().family, std::string("fake")));
+        expect(registry.refused().front().refused == &secondUnits) << "the refusal names the function refused";
+        expect(registry.refused().front().holder == &firstUnits) << "and the function that holds the word";
         expect(!registry.add({.family = "other", .opens = false, .receive = true, .transmit = false, .listUnits = nullptr})) << "a listing without a function";
         expect(!registry.add({.family = "", .opens = false, .receive = true, .transmit = false, .listUnits = secondUnits})) << "a listing without a family word";
+        expect(eq(registry.refused().size(), 1UZ)) << "a listing without a function or a word is not a refusal";
 
         expect(fatal(eq(registry.listings().size(), 1UZ)));
         const DeviceListing& held = registry.listings().front();
@@ -139,13 +166,12 @@ const boost::ut::suite<"DeviceListing"> deviceListingTests = [] {
     };
 
     "a library whose only listing names a held family word stays mapped, and the holder answers for the word"_test = [] {
-        std::ignore                                = listingLoader();
-        const std::size_t              nHeldBefore = gr::globalDeviceListingRegistry().listings().size();
-        const std::vector<std::string> directories{duplicateDirectory()};
-        const PluginLoader             loader(gr::globalBlockRegistry(), gr::globalSchedulerRegistry(), directories);
+        const std::size_t   nHeldBefore = gr::globalDeviceListingRegistry().listings().size();
+        const PluginLoader& loader      = duplicateLoader();
 
         expect(that % loader.failedPlugins().empty()) << "a refused listing fails no file";
-        expect(eq(loader.blockLibraries().size(), 1UZ)) << "the library offered a listing, and is kept mapped";
+        expect(fatal(eq(loader.blockLibraries().size(), 1UZ))) << "the library offered a listing, and is kept mapped";
+        expect(eq(loader.blockLibraries().back().nDeviceListings, 0UZ)) << "it added no family word";
         expect(eq(gr::globalDeviceListingRegistry().listings().size(), nHeldBefore)) << "the registry holds no second listing";
 
         const DeviceList              list  = loader.listDevices();
@@ -153,6 +179,41 @@ const boost::ut::suite<"DeviceListing"> deviceListingTests = [] {
         expect(fatal(eq(units.size(), 3UZ))) << "the holder answers for the word";
         expect(eq(units[0].selector, std::string("fakelibrary:serial=FAKE0001")));
         expect(eq(std::ranges::count(list.families, std::string("fakelibrary"), &ListedFamily::family), 1L)) << "the word is reported once";
+    };
+
+    "a second registration of a family word is refused, and names the file that offered it and the holder"_test = [] {
+        const PluginLoader& loader = duplicateLoader();
+
+        const std::vector<RefusedDeviceListing> refused = loader.refusedDeviceListings();
+        expect(eq(refused.size(), 2UZ));
+        const RefusedDeviceListing* library = refusalOf(refused, "fakelibrary");
+        expect(fatal(library != nullptr));
+        expect(isFixtureLibrary(library->file, "device_listing_duplicate", "device_listing_duplicate_library")) << library->file;
+        expect(isFixtureLibrary(library->holder, "device_listing", "device_listing_library")) << library->holder;
+        const RefusedDeviceListing* plugin = refusalOf(refused, "fakeplugin");
+        expect(fatal(plugin != nullptr));
+        expect(isFixtureLibrary(plugin->file, "device_listing_duplicate", "device_listing_duplicate_plugin")) << plugin->file;
+        expect(isFixtureLibrary(plugin->holder, "device_listing", "device_listing_plugin")) << plugin->holder;
+
+        const DeviceList list = loader.listDevices();
+        expect(eq(std::ranges::count(list.families, std::string("fakeplugin"), &ListedFamily::family), 1L)) << "a word the process's registry holds is reported once";
+        expect(eq(unitsOf(list, "fakeplugin").size(), 1UZ)) << "and the holder answers for it";
+    };
+
+    "a listing a plugin keeps in its own registry reaches the loader through the plugin interface"_test = [] {
+        const PluginLoader& loader = duplicateLoader();
+
+        expect(fatal(eq(loader.plugins().size(), 1UZ)));
+        const std::vector<DeviceListing> offered = loader.plugins().front()->deviceListings();
+        expect(eq(offered.size(), 2UZ)) << "the plugin's registry holds both words";
+        expect(!holds("fakeowned")) << "the process's registry holds neither: the plugin registered into its own";
+
+        const DeviceList              list  = loader.listDevices();
+        const std::vector<ListedUnit> units = unitsOf(list, "fakeowned");
+        expect(fatal(eq(units.size(), 1UZ))) << "a word only the plugin offers is listed";
+        expect(eq(units[0].selector, std::string("fakeowned:index=0")));
+        expect(!units[0].receive && units[0].transmit);
+        expect(refusalOf(loader.refusedDeviceListings(), "fakeowned") == nullptr) << "and it is no refusal";
     };
 
     "a file refused for its own or a scheduler's plugin ABI version leaves no device listing behind"_test = [] {

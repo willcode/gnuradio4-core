@@ -147,10 +147,14 @@ add_abi_block_library(block_library_abi_two_argument)
 target_compile_definitions(block_library_abi_two_argument PRIVATE BLOCK_LIBRARY_TWO_ARGUMENT)
 
 # A block library and a plugin that register device listings of invented units, in a directory of their own. In a second
-# directory a library registers one of the same family words, which the first directory's library holds.
+# directory a library and a plugin register one of the same family words each, which the first directory's files hold.
+# The second plugin registers into its own registry, which the plugin interface hands over.
 add_block_library(device_listing_library device_listing)
 add_non_blocklib_plugin(device_listing_plugin)
 set_target_properties(device_listing_plugin PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${TESTS_BINARY_PATH}/device_listing)
+add_non_blocklib_plugin(device_listing_duplicate_plugin)
+set_target_properties(device_listing_duplicate_plugin PROPERTIES LIBRARY_OUTPUT_DIRECTORY
+                                                                 ${TESTS_BINARY_PATH}/device_listing_duplicate)
 add_block_library(device_listing_duplicate_library device_listing_duplicate)
 
 # Three files that each register a device listing, in a directory of their own: a library with a scheduler at plugin ABI
