@@ -1,11 +1,16 @@
 #include <boost/ut.hpp>
 
+#include <algorithm>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <iterator>
+#include <ranges>
+#include <span>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include <gnuradio-4.0/Block.hpp>
@@ -150,7 +155,29 @@ struct TwoInTwoOut {
     }
 };
 
+// A stream-buffer span that exposes its storage only through its iterators, as the span concepts allow: it has no member data().
+template<typename TElement>
+struct IteratorOnlySpan {
+    using value_type = std::remove_cv_t<TElement>;
+
+    TElement*   first = nullptr;
+    std::size_t count = 0UZ;
+
+    [[nodiscard]] TElement*   begin() const noexcept { return first; }
+    [[nodiscard]] TElement*   end() const noexcept { return first + count; }
+    [[nodiscard]] std::size_t size() const noexcept { return count; }
+
+    bool consume(std::size_t) noexcept { return true; }
+    void publish(std::size_t) noexcept {}
+};
+
 } // namespace gr::qa_processone_pure
+
+// SpanLike converts the span to std::span as an rvalue, which std::span accepts for a borrowed range; the span does not own its storage
+namespace std::ranges {
+template<typename TElement>
+inline constexpr bool enable_borrowed_range<gr::qa_processone_pure::IteratorOnlySpan<TElement>> = true;
+} // namespace std::ranges
 
 const boost::ut::suite<"processOne const loop"> processOnePureTests = [] {
     using namespace boost::ut;
@@ -191,6 +218,22 @@ const boost::ut::suite<"processOne const loop"> processOnePureTests = [] {
             }
         }
         expect(firstFailure.empty()) << firstFailure;
+    };
+
+    "a span type without a member data() over a const processOne"_test = [] {
+        static_assert(gr::ReaderSpanLike<IteratorOnlySpan<const std::complex<float>>> && gr::WriterSpanLike<IteratorOnlySpan<std::complex<float>>>);
+        constexpr std::size_t            n = 33UZ;
+        std::vector<std::complex<float>> input(n);
+        std::vector<std::complex<float>> output(n);
+        for (std::size_t i = 0UZ; i < n; ++i) {
+            input[i] = sampleAt<std::complex<float>>(i);
+        }
+        ComplexAffine block;
+        auto          inputSpans  = std::tuple{IteratorOnlySpan<const std::complex<float>>{input.data(), n}};
+        auto          outputSpans = std::tuple{IteratorOnlySpan<std::complex<float>>{output.data(), n}};
+        expect(block.invokeProcessOnePure(inputSpans, outputSpans, n) == gr::work::Status::OK);
+        const auto mismatch = std::ranges::mismatch(input, output, [&block](std::complex<float> x, std::complex<float> y) { return block.processOne(x) == y; });
+        expect(mismatch.in1 == input.end()) << "the first output that differs is at" << std::distance(input.begin(), mismatch.in1);
     };
 };
 
