@@ -119,7 +119,7 @@ program is told apart from one a library brought.
 --json, --markdown and --html each select one form of the report, and a
 command line that selects two is refused.
 
-The JSON document carries "schema": 2 and one shape per command. A field the
+The JSON document carries "schema": 3 and one shape per command. A field the
 framework holds nothing in is left out rather than written as null; an array is
 always present, and empty where the block declares none of it.
 
@@ -610,16 +610,6 @@ enum class FileKind : std::uint8_t { BlockLibrary, OrdinaryLibrary, NotLoaded, N
     case FileKind::OrdinaryLibrary: return "ordinary-library";
     case FileKind::NotLoaded: return "not-loaded";
     case FileKind::NotOpened: return "not-opened";
-    }
-    std::unreachable();
-}
-
-[[nodiscard]] std::string_view nameOf(gr::DataCacheDirectory::Origin origin) {
-    using enum gr::DataCacheDirectory::Origin;
-    switch (origin) {
-    case Environment: return "environment";
-    case User: return "user";
-    case None: return "none";
     }
     std::unreachable();
 }
@@ -1536,17 +1526,10 @@ void writeTotals(JsonWriter& json, const Totals& totals) {
     json.endObject();
 }
 
-// the data cache directory in use, written with '/' as the report writes every path whatever the platform
-[[nodiscard]] gr::DataCacheDirectory reportedDataCacheDirectory() {
-    gr::DataCacheDirectory dataCache = gr::dataCacheDirectory();
-    dataCache.path                   = std::filesystem::path(dataCache.path).generic_string();
-    return dataCache;
-}
-
 void reportVersionAsJson(const Context& context) {
     JsonWriter json;
     json.beginObject();
-    json.count("schema", 2UZ);
+    json.count("schema", 3UZ);
     json.member("command", "version");
 
     json.key("framework");
@@ -1566,10 +1549,6 @@ void reportVersionAsJson(const Context& context) {
     json.member("compilerVersion", CXX_COMPILER_VERSION);
     json.member("installPrefix", GR_TOOLS_INSTALLED_PREFIX);
     json.member("installedPluginDirectory", GR_TOOLS_INSTALLED_PLUGIN_DIRECTORY);
-    const gr::DataCacheDirectory dataCache = reportedDataCacheDirectory();
-    json.member("dataCacheDirectory", dataCache.path);
-    json.member("dataCacheOrigin", nameOf(dataCache.origin));
-    json.member("whyNotUserDataCacheDirectory", dataCache.whyNotUser);
     json.endObject();
 
     json.key("directories");
@@ -1630,18 +1609,6 @@ void reportVersionAsJson(const Context& context) {
     return rest.empty() ? std::string(".") : std::string(rest);
 }
 
-// The data cache directory in use for the report, with what chose it: the environment variable or the user's cache
-// directory, and when neither can be used, why not.
-[[nodiscard]] std::string dataCacheFact(const gr::DataCacheDirectory& dataCache) {
-    using enum gr::DataCacheDirectory::Origin;
-    switch (dataCache.origin) {
-    case Environment: return std::format("{}, from GR_DATA_CACHE_DIR", dataCache.path);
-    case User: return std::format("{}, the user's cache directory", dataCache.path);
-    case None: break;
-    }
-    return std::format("none, caching is off; {}", dataCache.user.empty() ? dataCache.whyNotUser : std::format("the user's {} cannot be used: {}", dataCache.user, dataCache.whyNotUser));
-}
-
 // the files of one directory under the directory's own line, by the name that tells them apart
 [[nodiscard]] std::vector<std::pair<std::string, std::vector<const FileFact*>>> byDirectory(const std::vector<FileFact>& files) {
     std::vector<std::pair<std::string, std::vector<const FileFact*>>> directories;
@@ -1657,7 +1624,7 @@ void reportVersionAsJson(const Context& context) {
     return directories;
 }
 
-// what this build of the framework is and where this installation keeps its plugins and its cache
+// what this build of the framework is and where this installation keeps its plugins
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> frameworkFacts() {
     std::vector<std::pair<std::string, std::string>> facts;
 #ifdef GR_ENABLE_BLOCK_REGISTRY
@@ -1673,7 +1640,6 @@ void reportVersionAsJson(const Context& context) {
     facts.emplace_back("compiler", std::format("{} {}", CXX_COMPILER_ID, CXX_COMPILER_VERSION));
     facts.emplace_back("install prefix", GR_TOOLS_INSTALLED_PREFIX);
     facts.emplace_back("plugin directory", underPrefix(GR_TOOLS_INSTALLED_PLUGIN_DIRECTORY, GR_TOOLS_INSTALLED_PREFIX));
-    facts.emplace_back("data cache", dataCacheFact(reportedDataCacheDirectory()));
     return facts;
 }
 
@@ -2072,7 +2038,7 @@ void reportBlocks(Context& context, const Options& options) {
     if (options.form == Form::Json) {
         JsonWriter json;
         json.beginObject();
-        json.count("schema", 2UZ);
+        json.count("schema", 3UZ);
         json.member("command", "blocks");
         writeLibraries(json, libraries, Registry::Blocks);
         writeTotals(json, context.totals);
@@ -2103,7 +2069,7 @@ void reportSchedulers(Context& context, const Options& options) {
     if (options.form == Form::Json) {
         JsonWriter json;
         json.beginObject();
-        json.count("schema", 2UZ);
+        json.count("schema", 3UZ);
         json.member("command", "schedulers");
         writeLibraries(json, libraries, Registry::Schedulers);
         writeTotals(json, context.totals);
@@ -2137,7 +2103,7 @@ void reportSchedulers(Context& context, const Options& options) {
 void writeDevicesAsJson(const gr::DeviceList& list) {
     JsonWriter json;
     json.beginObject();
-    json.count("schema", 2UZ);
+    json.count("schema", 3UZ);
     json.member("command", "devices");
     json.key("units");
     json.beginArray();
@@ -2269,7 +2235,7 @@ void reportDevices(const Context& context, const Options& options) {
     if (options.form == Form::Json) {
         JsonWriter json;
         json.beginObject();
-        json.count("schema", 2UZ);
+        json.count("schema", 3UZ);
         json.member("command", "block");
         json.member("query", wanted);
         json.key("blocks");

@@ -1,21 +1,10 @@
-#include <chrono>
 #include <cstdlib>
 #include <filesystem>
-#include <format>
 #include <fstream>
-#include <optional>
-#include <print>
 #include <string>
-#include <system_error>
-#include <thread>
-#include <utility>
 #include <vector>
 
 #include <boost/ut.hpp>
-
-#ifndef __EMSCRIPTEN__
-#include <httplib.h>
-#endif
 
 #include <build_configure.hpp>
 
@@ -27,41 +16,9 @@ namespace ut = boost::ut;
 
 namespace {
 
-const std::string kAssetsDir  = std::string(TESTS_SOURCE_PATH) + "/assets";
-const std::string kServerBase = "http://127.0.0.1:" + std::to_string(HTTP_SERVER_PORT);
-const std::string kCacheDir   = gr::detail::YamlDefinitionsLoader::assetsCacheDir() + "/asset_cache";
-const bool        kSkipRemote = true;
+const std::string kAssetsDir = std::string(TESTS_SOURCE_PATH) + "/assets";
 
-// sets the variable, or clears it when there is no value; Windows has no setenv, and _putenv_s clears on an empty value
-void setVariable(const std::string& name, const std::optional<std::string>& value) {
-#ifdef _WIN32
-    ::_putenv_s(name.c_str(), value.value_or("").c_str());
-#else
-    if (value.has_value()) {
-        ::setenv(name.c_str(), value->c_str(), 1);
-    } else {
-        ::unsetenv(name.c_str());
-    }
-#endif
-}
-
-// sets or clears one environment variable for the length of a case, and puts back the value it found
-class EnvironmentVariable {
-    std::string                _name;
-    std::optional<std::string> _found;
-
-public:
-    EnvironmentVariable(std::string name, const std::optional<std::string>& value) : _name(std::move(name)) {
-        if (const char* found = std::getenv(_name.c_str()); found != nullptr) {
-            _found = found;
-        }
-        setVariable(_name, value);
-    }
-    ~EnvironmentVariable() { setVariable(_name, _found); }
-    EnvironmentVariable(const EnvironmentVariable&)            = delete;
-    EnvironmentVariable& operator=(const EnvironmentVariable&) = delete;
-};
-
+[[maybe_unused]]
 gr::PluginLoader makeLoader(const std::vector<std::string>& paths) {
     static gr::BlockRegistry     registry;
     static gr::SchedulerRegistry schedulerRegistry;
@@ -79,14 +36,6 @@ gr::PluginLoader makeLoaderWithPlugins(const std::vector<std::string>& assetPath
     allPaths.insert(allPaths.end(), assetPaths.begin(), assetPaths.end());
     return gr::PluginLoader(registry, schedulerRegistry, allPaths);
 }
-
-std::filesystem::path cachePathFor(std::string_view uri) { return std::filesystem::path(kCacheDir) / gr::detail::uriToCacheFilename(uri); }
-
-std::filesystem::path versionPathFor(std::string_view uri) { return cachePathFor(uri).replace_extension(".version"); }
-
-const std::string kDeltaStamp = "2020-06-15-12:00:00";
-
-void clearCache() { std::filesystem::remove_all(kCacheDir); }
 
 } // namespace
 
@@ -211,9 +160,8 @@ const boost::ut::suite AssetsLoadingTests = [] {
     };
 #endif
 
-    // a definition on disk is read on every load, so an edit reaches the loader immediately; the
-    // cache holds only assets that were expensive to fetch, and there are none of those here
-    "local asset: an edit between loads is served without clearing the cache"_test = [] {
+    // the loader reads a definition from disk on every load; the next load sees an edit
+    "local asset: an edit between loads reaches the loader"_test = [] {
         const auto root = std::filesystem::temp_directory_path() / "gr4_qa_local_asset_edit";
         std::filesystem::remove_all(root);
         std::filesystem::create_directories(root);
@@ -236,9 +184,7 @@ const boost::ut::suite AssetsLoadingTests = [] {
         auto        second = makeLoader({root.string()});
         const auto& defs   = second.definitionForBlockName();
         expect(defs.contains("SecondEdition")) << "the edited definition must reach the loader";
-        expect(!defs.contains("FirstEdition")) << "the previous definition must not be served from a cache";
-
-        expect(!std::filesystem::exists(cachePathFor(root.string() + "/block_edited.yaml"))) << "a local asset must not be cached";
+        expect(!defs.contains("FirstEdition")) << "the previous definition must not be served";
 
         std::filesystem::remove_all(root);
     };
@@ -330,287 +276,5 @@ const boost::ut::suite AssetsLoadingTests = [] {
 
         std::filesystem::remove_all(root);
     };
-
-    // The user's cache directory is a tree of the case's own, so the case holds wherever it runs.
-    "the cache directory is GR_DATA_CACHE_DIR from the environment when set and not empty, else the user's cache"_test = [] {
-        using Origin                        = gr::DataCacheDirectory::Origin;
-        namespace fs                        = std::filesystem;
-        const fs::path            root      = fs::temp_directory_path() / "gr4_qa_cache_override";
-        const std::string         override  = (root / "override").string();
-        const std::string         userCache = (root / "xdg" / "gnuradio4" / "cache").string();
-        const EnvironmentVariable xdgVariable("XDG_CACHE_HOME", (root / "xdg").string());
-        {
-            const EnvironmentVariable variable("GR_DATA_CACHE_DIR", override);
-            expect(eq(gr::detail::YamlDefinitionsLoader::assetsCacheDir(), override)) << "the environment must override the user's cache";
-            expect(eq(gr::dataCacheDirectory().path, override));
-            expect(gr::dataCacheDirectory().origin == Origin::Environment);
-        }
-        {
-            const EnvironmentVariable    empty("GR_DATA_CACHE_DIR", std::string());
-            const gr::DataCacheDirectory chosen = gr::dataCacheDirectory();
-            expect(chosen.origin == Origin::User) << "an empty variable counts as unset";
-            expect(eq(chosen.path, userCache));
-        }
-        const EnvironmentVariable    variable("GR_DATA_CACHE_DIR", std::nullopt);
-        const gr::DataCacheDirectory chosen = gr::dataCacheDirectory();
-        expect(chosen.origin == Origin::User) << "without the variable the user's cache applies";
-        expect(eq(chosen.path, userCache)) << "the default is gnuradio4/cache under XDG_CACHE_HOME, no compiled path";
-        expect(eq(chosen.user, userCache));
-        expect(chosen.whyNotUser.empty()) << chosen.whyNotUser;
-        expect(override != userCache) << "the two arms must name different directories";
-        expect(!fs::exists(root)) << "the choice made a directory";
-    };
-
-    // Each arm points the user's cache at a tree of its own: under a regular file, under a directory the process may not
-    // write to, under a broken symbolic link, and under HOME. The case makes the asset_cache subdirectory of a chosen
-    // directory, as the loader does.
-    "no directory is chosen when the user's cache cannot be made, and a named one is taken as given"_test = [] {
-        using Origin              = gr::DataCacheDirectory::Origin;
-        namespace fs              = std::filesystem;
-        const fs::path  root      = fs::temp_directory_path() / "gr4_qa_cache_fallback";
-        const fs::path  file      = root / "file";
-        const fs::path  locked    = root / "locked";
-        const fs::path  xdg       = root / "xdg";
-        const fs::path  home      = root / "home";
-        const fs::path  xdgCache  = xdg / "gnuradio4" / "cache";
-        const fs::path  homeCache = home / ".cache" / "gnuradio4" / "cache";
-        const fs::path  dangling  = root / "dangling";
-        std::error_code ignored;
-        fs::remove_all(root, ignored);
-        fs::create_directories(locked);
-        std::ofstream(file) << "a file where the cache directory's parent would be\n";
-        fs::create_symlink(root / "absent", dangling);
-
-        const EnvironmentVariable variable("GR_DATA_CACHE_DIR", std::nullopt);
-        const EnvironmentVariable homeVariable("HOME", home.string());
-
-        {
-            const EnvironmentVariable    xdgVariable("XDG_CACHE_HOME", xdg.string());
-            const gr::DataCacheDirectory fromXdg = gr::dataCacheDirectory();
-            expect(fromXdg.origin == Origin::User) << "the instrument: a cache directory that can be made is taken";
-            expect(eq(fromXdg.path, xdgCache.string())) << "the user's cache directory is under XDG_CACHE_HOME";
-            expect(!fs::exists(xdgCache)) << "the choice made a directory";
-            std::error_code madeXdg;
-            fs::create_directories(fs::path(fromXdg.path) / "asset_cache", madeXdg);
-            expect(!madeXdg) << madeXdg.message();
-        }
-
-        {
-            const EnvironmentVariable    noXdg("XDG_CACHE_HOME", std::nullopt);
-            const gr::DataCacheDirectory fromHome = gr::dataCacheDirectory();
-            expect(fromHome.origin == Origin::User);
-            expect(eq(fromHome.path, homeCache.string())) << "without XDG_CACHE_HOME the user's cache directory is under HOME";
-        }
-
-        {
-            const EnvironmentVariable    relativeXdg("XDG_CACHE_HOME", "relative/cache");
-            const gr::DataCacheDirectory fromHome = gr::dataCacheDirectory();
-            expect(eq(fromHome.path, homeCache.string())) << "a relative XDG_CACHE_HOME is ignored";
-        }
-
-        {
-            const EnvironmentVariable    link("XDG_CACHE_HOME", dangling.string());
-            const gr::DataCacheDirectory none = gr::dataCacheDirectory();
-            expect(none.origin == Origin::None) << "a directory cannot be made under a broken symbolic link";
-            expect(none.path.empty());
-            expect(eq(none.whyNotUser, std::format("{} is a broken symbolic link", dangling.string())));
-        }
-
-        fs::permissions(locked, fs::perms::owner_read | fs::perms::owner_exec);
-        if (std::ofstream(locked / "probe")) {
-            std::println("the process writes to a directory without write permission; the unwritable-directory arm has no subject here");
-        } else {
-            const EnvironmentVariable    lockedXdg("XDG_CACHE_HOME", locked.string());
-            const gr::DataCacheDirectory fromLocked = gr::dataCacheDirectory();
-            expect(fromLocked.origin == Origin::None);
-            expect(fromLocked.whyNotUser.starts_with(std::format("{}: ", locked.string()))) << fromLocked.whyNotUser;
-        }
-        fs::permissions(locked, fs::perms::owner_all, ignored);
-
-        {
-            const EnvironmentVariable    blockedXdg("XDG_CACHE_HOME", (file / "xdg").string());
-            const gr::DataCacheDirectory none = gr::dataCacheDirectory();
-            expect(none.origin == Origin::None) << "the user's cache cannot be made";
-            expect(none.path.empty());
-            expect(eq(none.user, (file / "xdg" / "gnuradio4" / "cache").string()));
-            expect(eq(none.whyNotUser, std::format("{} is not a directory", file.string())));
-
-            const EnvironmentVariable    named("GR_DATA_CACHE_DIR", (file / "named").string());
-            const gr::DataCacheDirectory fromEnvironment = gr::dataCacheDirectory();
-            expect(fromEnvironment.origin == Origin::Environment) << "the variable is taken as given, whether or not it can be made";
-            expect(eq(fromEnvironment.path, (file / "named").string()));
-            expect(fromEnvironment.user.empty()) << "the user's cache was never considered";
-        }
-
-        {
-            const EnvironmentVariable    noXdg("XDG_CACHE_HOME", std::nullopt);
-            const EnvironmentVariable    noHome("HOME", std::nullopt);
-            const gr::DataCacheDirectory none = gr::dataCacheDirectory();
-            expect(none.origin == Origin::None) << "neither XDG_CACHE_HOME nor HOME names a directory";
-            expect(none.user.empty());
-            expect(!none.whyNotUser.empty());
-        }
-
-        fs::remove_all(root, ignored);
-    };
-
-    // ── remote tests (server started by CMake fixture) ────────────────────────
-
 #endif
-
-    "remote happy path: two blocks loaded via http from root_a"_test = [] {
-        if (kSkipRemote) {
-            return;
-        }
-        clearCache();
-        auto loader = makeLoader({kServerBase + "/root_a"});
-
-        const auto AlphaBlock = "MyAlphaBlock";
-        const auto BetaBlock  = "MyBetaBlock";
-
-        const auto& defs = loader.definitionForBlockName();
-        expect(eq(defs.size(), 2_ul));
-        expect(defs.contains(AlphaBlock));
-        expect(defs.contains(BetaBlock));
-
-        expect(hasOneSubgraphBlock(defs.at(AlphaBlock).definition));
-        expect(hasOneSubgraphBlock(defs.at(BetaBlock).definition));
-    };
-
-    "remote missing index.yaml: map stays empty, no crash"_test = [] {
-        if (kSkipRemote) {
-            return;
-        }
-        clearCache();
-        auto loader = makeLoader({kServerBase + "/nonexistent_root"});
-        expect(loader.definitionForBlockName().empty());
-    };
-
-    "remote multiple URI roots: each contributes independent entries"_test = [] {
-        if (kSkipRemote) {
-            return;
-        }
-        clearCache();
-        auto loader = makeLoader({kServerBase + "/root_a", kServerBase + "/root_b"});
-
-        const auto AlphaBlock = "MyAlphaBlock";
-        const auto BetaBlock  = "MyBetaBlock";
-        const auto GammaBlock = "MyGammaBlock";
-
-        const auto& defs = loader.definitionForBlockName();
-        expect(eq(defs.size(), 3_ul));
-        expect(defs.contains(AlphaBlock));
-        expect(defs.contains(BetaBlock));
-        expect(defs.contains(GammaBlock));
-    };
-
-    // ── cache tests ───────────────────────────────────────────────────────────
-
-    "cache: loading remote asset creates a cache file"_test = [] {
-        if (kSkipRemote) {
-            return;
-        }
-        clearCache();
-        const std::string blockUri = kServerBase + "/root_cache/block_delta.yaml";
-
-        auto loader = makeLoader({kServerBase + "/root_cache"});
-
-        const auto DeltaBlock = "MyDeltaBlock";
-
-        expect(loader.definitionForBlockName().contains(DeltaBlock));
-        expect(std::filesystem::exists(cachePathFor(blockUri)));
-    };
-
-    "cache: fresh cache is used instead of remote"_test = [] {
-        if (kSkipRemote) {
-            return;
-        }
-        clearCache();
-        const std::string blockUri = kServerBase + "/root_cache/block_delta.yaml";
-
-        // First load: populates cache.
-        {
-            auto loader = makeLoader({kServerBase + "/root_cache"});
-            expect(std::filesystem::exists(cachePathFor(blockUri)));
-        }
-
-        // Overwrite the cache file with a distinguishable block type, leaving the sidecar stamp at
-        // the value index.yaml carries, so the cached copy is the current version of that asset.
-        {
-            std::ofstream f(cachePathFor(blockUri));
-            f << "definition_metadata:\n  block_type: CachedDeltaBlock\n";
-        }
-        {
-            std::ofstream f(versionPathFor(blockUri));
-            f << kDeltaStamp;
-        }
-
-        auto loader = makeLoader({kServerBase + "/root_cache"});
-
-        const auto DeltaBlock       = "MyDeltaBlock";
-        const auto CachedDeltaBlock = "CachedDeltaBlock";
-
-        // Should have read from cache, not remote.
-        expect(loader.definitionForBlockName().contains(CachedDeltaBlock));
-        expect(!loader.definitionForBlockName().contains(DeltaBlock));
-    };
-
-    "cache: stale cache is refreshed from remote"_test = [] {
-        if (kSkipRemote) {
-            return;
-        }
-        clearCache();
-        const std::string blockUri = kServerBase + "/root_cache/block_delta.yaml";
-
-        // Pre-seed the cache with content stamped for a version index.yaml no longer names.
-        std::filesystem::create_directories(kCacheDir);
-        {
-            std::ofstream f(cachePathFor(blockUri));
-            f << "definition_metadata:\n  block_type: StaleBlock\n";
-        }
-        {
-            std::ofstream f(versionPathFor(blockUri));
-            f << "2019-01-01-00:00:00";
-        }
-
-        auto loader = makeLoader({kServerBase + "/root_cache"});
-
-        const auto DeltaBlock = "MyDeltaBlock";
-        const auto StaleBlock = "StaleBlock";
-
-        // Stale cache should have been ignored; remote content loaded.
-        expect(loader.definitionForBlockName().contains(DeltaBlock));
-        expect(!loader.definitionForBlockName().contains(StaleBlock));
-        // Cache should now be refreshed: the sidecar carries the stamp index.yaml names.
-        const auto refreshed = gr::detail::readUriToString(versionPathFor(blockUri).string());
-        expect(refreshed.has_value() && *refreshed == kDeltaStamp);
-    };
 };
-
-int main() {
-#ifndef __EMSCRIPTEN__
-    httplib::Server httpServer;
-    httpServer.set_mount_point("/", kAssetsDir);
-    auto serverThread = std::thread([&httpServer] { httpServer.listen("127.0.0.1", HTTP_SERVER_PORT); });
-    httpServer.wait_until_ready();
-#else
-    // Poll the pre-js HTTP server until a known asset responds. This replaces a
-    // blind sleep; Node's http.createServer().listen(...) has no synchronous
-    // ready signal, so probing is the only deterministic option here.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (auto content = gr::detail::readUriToString(kServerBase + "/root_a/index.yaml"); content && !content->empty()) {
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    }
-#endif
-
-    const int result = boost::ut::cfg<boost::ut::override>.run();
-
-#ifndef __EMSCRIPTEN__
-    httpServer.stop();
-    serverThread.join();
-#endif
-    return result;
-}

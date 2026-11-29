@@ -458,35 +458,16 @@ const boost::ut::suite<"GrInfo"> grInfoTests = [] {
         expect(!isOneJsonDocument("{\"a\": 1")) << "a document left open";
     };
 
-    // The text report cuts a long path to its tail and wraps a long value across lines. The text arms join the lines and
-    // look for the path's last component; the JSON arms look for the whole path.
-    "version reports the data cache directory in use, the one GR_DATA_CACHE_DIR names when it is set"_test = [] {
-        const std::string named        = (std::filesystem::temp_directory_path() / "gr4_qa_grinfo_cache").generic_string();
-        const std::string fromVariable = "gr4_qa_grinfo_cache, from GR_DATA_CACHE_DIR";
-        {
-            const EnvironmentVariable unset("GR_DATA_CACHE_DIR", std::nullopt);
-            const EnvironmentVariable xdg("XDG_CACHE_HOME", (std::filesystem::temp_directory_path() / "gr4_qa_grinfo_xdg").string());
-            const Result              user = run({"version", "--json"});
-            expect(eq(user.exitCode, 0)) << user.output;
-            expect(user.output.contains("\"dataCacheOrigin\": \"user\"")) << "without the variable the origin is the user's cache" << user.output;
-            expect(user.output.contains("gr4_qa_grinfo_xdg/gnuradio4/cache")) << user.output;
-            expect(!user.output.contains(named)) << user.output;
-
-            const Result text = run({"version"});
-            expect(eq(text.exitCode, 0)) << text.output;
-            expect(text.output.contains("data cache")) << text.output;
-            expect(!withSingleSpaces(text.output).contains(fromVariable)) << "without the variable the text names no variable" << text.output;
-        }
-
-        const EnvironmentVariable variable("GR_DATA_CACHE_DIR", named);
-        const Result              json = run({"version", "--json"});
-        expect(eq(json.exitCode, 0)) << json.output;
-        expect(json.output.contains(std::format("\"dataCacheDirectory\": \"{}\"", named))) << json.output;
-        expect(json.output.contains("\"dataCacheOrigin\": \"environment\"")) << json.output;
-
+    // runs in every build, with or without the test plugins
+    "version reports, and version --json is one document of the current schema"_test = [] {
         const Result text = run({"version"});
         expect(eq(text.exitCode, 0)) << text.output;
-        expect(withSingleSpaces(text.output).contains(fromVariable)) << text.output;
+        expect(text.output.contains("plugin directory")) << text.output;
+
+        const Result json = run({"version", "--json"}, Streams::standardOutput);
+        expect(eq(json.exitCode, 0)) << json.output;
+        expect(isOneJsonDocument(json.output)) << json.output;
+        expect(json.output.contains("\"schema\": 3")) << json.output;
     };
 
 #ifdef GR_TOOLS_WITH_CORE_TEST_PLUGINS
@@ -513,7 +494,7 @@ const boost::ut::suite<"GrInfo"> grInfoTests = [] {
         const Result version = run(overTestDirectories({"version", "--json"}), Streams::standardOutput);
         expect(eq(version.exitCode, 0)) << version.output;
         expect(isOneJsonDocument(version.output)) << version.output;
-        expect(version.output.contains("\"schema\": 2")) << version.output;
+        expect(version.output.contains("\"schema\": 3")) << version.output;
         for (const std::string_view key : {"\"framework\"", "\"directories\"", "\"libraries\"", "\"plugins\"", "\"schedulers\"", "\"totals\"", "\"blockKeys\""}) {
             expect(version.output.contains(key)) << key << version.output;
         }
@@ -537,7 +518,7 @@ const boost::ut::suite<"GrInfo"> grInfoTests = [] {
         const Result blocks = run(overTestDirectories({"blocks", "--json"}), Streams::standardOutput);
         expect(eq(blocks.exitCode, 0)) << blocks.output;
         expect(isOneJsonDocument(blocks.output)) << blocks.output;
-        expect(blocks.output.contains("\"schema\": 2")) << blocks.output;
+        expect(blocks.output.contains("\"schema\": 3")) << blocks.output;
         for (const std::string_view key : {"\"libraries\"", "\"families\"", "\"instantiations\"", "\"LibraryDoubler\""}) {
             expect(blocks.output.contains(key)) << key << blocks.output;
         }

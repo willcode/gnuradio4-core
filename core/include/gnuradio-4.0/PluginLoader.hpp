@@ -53,27 +53,6 @@ using namespace std::string_view_literals;
 // Forward declaration needed for instantiateBlockFromYamlDefinition before PluginLoader is fully defined.
 class PluginLoader;
 
-/// The data cache directory in use, its origin, and the reason the user's cache cannot be used when it was passed over.
-struct DataCacheDirectory {
-    enum class Origin : std::uint8_t { Environment, User, None };
-
-    std::string path; ///< the directory in use, empty with Origin::None
-    Origin      origin = Origin::None;
-    std::string user;       ///< the user's cache directory, empty when it was not tried
-    std::string whyNotUser; ///< why the user's cache directory cannot be used, empty when it was not passed over
-};
-
-/**
- * @brief The data cache directory the plugin loader keeps remote assets in.
- *
- * The GR_DATA_CACHE_DIR environment variable names it when set and not empty. Otherwise it is the user's cache
- * directory when that can be made: `gnuradio4/cache` under `$XDG_CACHE_HOME` when that is an absolute path, else under
- * `$HOME/.cache`. With neither, caching is off. A missing directory can be made when its nearest existing ancestor is
- * a directory the process may write to. A path through a broken symbolic link cannot be made. The call makes nothing;
- * the loader makes the directory on first use.
- */
-[[nodiscard]] DataCacheDirectory dataCacheDirectory();
-
 namespace detail {
 
 using gr::pmt::yaml::ParseError;
@@ -93,15 +72,9 @@ inline std::string joinUri(const std::string& base, const std::string& file) {
                                  : base + '/' + file;
 }
 
-inline bool isRemoteUri(std::string_view uri) noexcept { return uri.starts_with("http://") || uri.starts_with("https://"); }
-
 inline std::expected<std::string, ParseError> readUriToString(std::string_view uri) {
-    const auto uriString = std::string(uri);
-    if (isRemoteUri(uriString)) {
-        return std::unexpected(ParseError{.message = "HTTP(S) asset loading is not available in gnuradio4-core"});
-    }
-
-    const auto    path = uriString.starts_with("file://") ? uriString.substr(7) : uriString;
+    const auto    uriString = std::string(uri);
+    const auto    path      = uriString.starts_with("file://") ? uriString.substr(7) : uriString;
     std::ifstream input(path, std::ios::binary);
     if (!input) {
         return std::unexpected(ParseError{.message = std::format("Failed to read URI {}", uriString)});
@@ -111,26 +84,11 @@ inline std::expected<std::string, ParseError> readUriToString(std::string_view u
     return content.str();
 }
 
-inline std::string uriToCacheFilename(std::string_view uri) {
-    // FNV-1a 64-bit: deterministic across runs, collision-resistant, NAME_MAX-safe.
-    constexpr std::uint64_t fnvOffset = 0xcbf29ce484222325ULL;
-    constexpr std::uint64_t fnvPrime  = 0x100000001b3ULL;
-    std::uint64_t           hash      = fnvOffset;
-    for (char c : uri) {
-        hash ^= static_cast<std::uint8_t>(c);
-        hash *= fnvPrime;
-    }
-    return std::format("{:016x}", hash);
-}
-
 struct YamlDefinitionsLoader {
     struct Definition {
         gr::property_map   definition;
         gr_plugin_metadata metadata;
     };
-
-    /// the data cache directory in use, as dataCacheDirectory() chooses it; empty when caching is off
-    static std::string assetsCacheDir() { return dataCacheDirectory().path; }
 
     std::unordered_map<std::string, Definition> _definitionForBlockName;
 
@@ -142,29 +100,6 @@ struct YamlDefinitionsLoader {
     explicit YamlDefinitionsLoader(std::span<const std::string> uris) { loadBlockDefinitions(uris); }
 
     void loadBlockDefinitions(std::span<const std::string> uris) {
-        // the directory is chosen and made on first use, so a run that reaches no remote asset makes none and
-        // says nothing about a cache it never needed
-        std::filesystem::path cacheDir;
-        std::optional<bool>   cacheReady;
-        auto                  cacheAvailable = [&] {
-            if (!cacheReady.has_value()) {
-                const DataCacheDirectory chosen = dataCacheDirectory();
-                if (chosen.path.empty()) {
-                    cacheReady = false;
-                    std::println(stderr, "warning: no plugin cache directory can be used ({}); caching disabled; set GR_DATA_CACHE_DIR to a writable directory", chosen.user.empty() ? chosen.whyNotUser : std::format("{} cannot be used: {}", chosen.user, chosen.whyNotUser));
-                    return false;
-                }
-                cacheDir = std::filesystem::path(chosen.path) / "asset_cache";
-                std::error_code createEc;
-                std::filesystem::create_directories(cacheDir, createEc);
-                cacheReady = !createEc && std::filesystem::is_directory(cacheDir);
-                if (!*cacheReady) {
-                    std::println(stderr, "warning: plugin cache directory {} cannot be made ({}); caching disabled; set GR_DATA_CACHE_DIR to a writable directory", cacheDir.string(), createEc ? createEc.message() : "not a directory");
-                }
-            }
-            return *cacheReady;
-        };
-
         auto getMapField = []<typename R>(const auto& map, const auto& key, const R& defaultValue) {
             auto it = map.find(key);
             if (it == map.cend()) {
@@ -176,6 +111,10 @@ struct YamlDefinitionsLoader {
         };
 
         for (const auto& uriBase : uris) {
+            if (uriBase.starts_with("http://") || uriBase.starts_with("https://")) {
+                std::println("warning: block definitions root {} skipped: HTTP(S) asset loading is not available in gnuradio4-core", uriBase);
+                continue;
+            }
             // Note: If all this was expected-based, this could have been a chain of and_then calls
             const auto indexContent = readUriToString(joinUri(uriBase, "index.yaml"));
             if (!indexContent) {
@@ -198,35 +137,7 @@ struct YamlDefinitionsLoader {
 
                 const auto blockUri = joinUri(uriBase, file);
 
-                std::expected<std::string, ParseError> blockContent;
-                // Only a remote asset is cached, and its copy is valid for exactly the `modified` stamp it was
-                // taken at: that stamp is written to a sidecar and compared as text, so the decision is between
-                // two versions of the same thing. A local asset is read straight from disk — copying a file that
-                // is already there buys nothing, and the copy is the only thing that can fall behind it.
-                if (isRemoteUri(blockUri) && cacheAvailable()) {
-                    const auto modified      = getMapField(*assetMap, "modified", "undefined"s);
-                    const auto cachePath     = cacheDir / uriToCacheFilename(blockUri);
-                    const auto versionPath   = std::filesystem::path(cachePath).replace_extension(".version");
-                    const auto cachedVersion = readUriToString(versionPath.string());
-                    if (cachedVersion && *cachedVersion == modified) {
-                        blockContent = readUriToString(cachePath.string());
-                    } else {
-                        blockContent = readUriToString(blockUri);
-                        if (blockContent) {
-                            // the stamp is written last, so an interrupted write leaves a miss rather than a
-                            // fresh stamp over stale content
-                            if (std::ofstream body(cachePath, std::ios::binary); body) {
-                                body << *blockContent;
-                                body.close();
-                                if (std::ofstream version(versionPath); version) {
-                                    version << modified;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    blockContent = readUriToString(blockUri);
-                }
+                const auto blockContent = readUriToString(blockUri);
                 // a skip is reported and counted where it happens: a definition that fails to
                 // register is otherwise indistinguishable from one nobody listed, and the first
                 // sign of it is a registry miss somewhere else entirely

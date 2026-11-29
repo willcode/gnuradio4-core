@@ -59,13 +59,6 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix "$HOME/gr4-core"
 ```
 
-The plugin loader keeps its cached data in a data cache directory that no
-build compiles in. The `GR_DATA_CACHE_DIR` environment variable names it when
-it is set and not empty. Otherwise the loader uses the user's cache directory,
-`gnuradio4/cache` under `$XDG_CACHE_HOME` or else under `$HOME/.cache`. When
-neither can be used, caching is off and the loader prints a warning that names
-the reason. `grinfo version` reports the directory in use.
-
 Downstream repositories should configure with:
 
 ```bash
