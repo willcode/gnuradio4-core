@@ -45,7 +45,7 @@ namespace {
         return std::numeric_limits<double>::quiet_NaN();
     }
     // integer-mode expressions return an int64 value; read whichever numeric arrived
-    return gr::recipe::detail::doubleOf(*result).value_or(0.0);
+    return gr::recipe::detail::numberOf<double>(*result).value_or(0.0);
 }
 
 } // namespace
@@ -876,7 +876,7 @@ blocks:
         expect(gainIt != staged.end()) << "the derived setting is staged on the interior block";
         if (gainIt != staged.end()) {
             // setStaged converts to the member's own float; read whichever numeric arrived
-            const double stagedGain = gr::recipe::detail::doubleOf(gainIt->second).value_or(0.0);
+            const double stagedGain = gr::recipe::detail::numberOf<double>(gainIt->second).value_or(0.0);
             expect(eq(static_cast<float>(stagedGain), static_cast<float>(48000.0 / (2.0 * std::numbers::pi * 5000.0)))) << "re-evaluated with the changed parameter";
         }
 
@@ -904,7 +904,7 @@ blocks:
         const auto gainAfter   = stagedAfter.find("gain");
         expect(gainAfter != stagedAfter.end());
         if (gainAfter != stagedAfter.end()) {
-            const double stagedGain = gr::recipe::detail::doubleOf(gainAfter->second).value_or(0.0);
+            const double stagedGain = gr::recipe::detail::numberOf<double>(gainAfter->second).value_or(0.0);
             expect(eq(static_cast<float>(stagedGain), static_cast<float>(96000.0 / (2.0 * std::numbers::pi * 5000.0)))) << "deviation stood at its last committed value through the refusal";
         }
     };
@@ -1093,7 +1093,7 @@ blocks:
         const auto gainIt = staged.find("gain");
         expect(gainIt != staged.end()) << "the clamped derivation re-evaluates through the binding";
         if (gainIt != staged.end()) {
-            expect(eq(static_cast<float>(gr::recipe::detail::doubleOf(gainIt->second).value_or(0.0)), 100000.0f)) << "the new rate falls between the bounds";
+            expect(eq(static_cast<float>(gr::recipe::detail::numberOf<double>(gainIt->second).value_or(0.0)), 100000.0f)) << "the new rate falls between the bounds";
         }
     };
 
@@ -1225,7 +1225,7 @@ blocks:
         const auto gainIt   = restaged.find("gain");
         expect(gainIt != restaged.end()) << "the change back to the committed value restages the first block";
         if (gainIt != restaged.end()) {
-            expect(eq(static_cast<float>(gr::recipe::detail::doubleOf(gainIt->second).value_or(0.0)), 1.0f));
+            expect(eq(static_cast<float>(gr::recipe::detail::numberOf<double>(gainIt->second).value_or(0.0)), 1.0f));
         }
     };
 

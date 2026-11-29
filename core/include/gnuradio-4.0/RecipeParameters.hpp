@@ -14,6 +14,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -43,12 +45,31 @@ struct ParameterDeclaration {
 
 namespace detail {
 
-[[nodiscard]] constexpr bool integralTypeWord(std::string_view type) noexcept {
-    return type == "int8" || type == "int16" || type == "int32" || type == "int64" //
-           || type == "uint8" || type == "uint16" || type == "uint32" || type == "uint64";
+/// one type word and the C++ type it names
+template<typename T>
+struct TypeWordEntry {
+    using type = T;
+    std::string_view word;
+};
+
+/// every type word but `string` and the vector words
+inline constexpr std::tuple kTypeWords{TypeWordEntry<bool>{"bool"}, TypeWordEntry<std::int8_t>{"int8"}, TypeWordEntry<std::int16_t>{"int16"}, TypeWordEntry<std::int32_t>{"int32"}, TypeWordEntry<std::int64_t>{"int64"}, //
+    TypeWordEntry<std::uint8_t>{"uint8"}, TypeWordEntry<std::uint16_t>{"uint16"}, TypeWordEntry<std::uint32_t>{"uint32"}, TypeWordEntry<std::uint64_t>{"uint64"}, TypeWordEntry<float>{"float32"}, TypeWordEntry<double>{"float64"}};
+
+/// Calls `check` with the C++ type the type word `type` names and returns its result; false for `string`, a vector word
+/// or an unknown word.
+template<typename TCheck>
+[[nodiscard]] constexpr bool checkAsTypeOf(std::string_view type, TCheck&& check) {
+    return std::apply([&](const auto&... entry) { return ((entry.word == type && check.template operator()<typename std::remove_cvref_t<decltype(entry)>::type>()) || ...); }, kTypeWords);
 }
 
-[[nodiscard]] constexpr bool numericTypeWord(std::string_view type) noexcept { return integralTypeWord(type) || type == "float32" || type == "float64"; }
+[[nodiscard]] constexpr bool integralTypeWord(std::string_view type) noexcept {
+    return checkAsTypeOf(type, []<typename T>() { return std::is_integral_v<T> && !std::is_same_v<T, bool>; });
+}
+
+[[nodiscard]] constexpr bool numericTypeWord(std::string_view type) noexcept {
+    return checkAsTypeOf(type, []<typename T>() { return std::is_arithmetic_v<T> && !std::is_same_v<T, bool>; });
+}
 
 /// A vector type word is a scalar one with `[]` after it: `float64[]`, `int32[]`, `string[]`.
 [[nodiscard]] constexpr bool vectorTypeWord(std::string_view type) noexcept { return type.ends_with("[]") && (numericTypeWord(type.substr(0UZ, type.size() - 2UZ)) || type.substr(0UZ, type.size() - 2UZ) == "bool" || type.substr(0UZ, type.size() - 2UZ) == "string"); }
@@ -61,69 +82,23 @@ namespace detail {
 
 [[nodiscard]] constexpr bool knownTypeWord(std::string_view type) noexcept { return numericTypeWord(type) || type == "bool" || type == "string" || vectorTypeWord(type); }
 
-/// the numeric content of a parameter value, whichever numeric alternative it holds
-[[nodiscard]] inline std::optional<double> doubleOf(const pmt::Value& value) noexcept {
-    if (const auto* v = value.get_if<double>()) {
-        return *v;
-    }
-    if (const auto* v = value.get_if<float>()) {
-        return static_cast<double>(*v);
-    }
-    if (const auto* v = value.get_if<std::int64_t>()) {
-        return static_cast<double>(*v);
-    }
-    if (const auto* v = value.get_if<std::uint64_t>()) {
-        return static_cast<double>(*v);
-    }
-    if (const auto* v = value.get_if<std::int32_t>()) {
-        return static_cast<double>(*v);
-    }
-    if (const auto* v = value.get_if<std::uint32_t>()) {
-        return static_cast<double>(*v);
-    }
-    if (const auto* v = value.get_if<std::int16_t>()) {
-        return static_cast<double>(*v);
-    }
-    if (const auto* v = value.get_if<std::uint16_t>()) {
-        return static_cast<double>(*v);
-    }
-    if (const auto* v = value.get_if<std::int8_t>()) {
-        return static_cast<double>(*v);
-    }
-    if (const auto* v = value.get_if<std::uint8_t>()) {
-        return static_cast<double>(*v);
-    }
-    return std::nullopt;
-}
-
-/// the integral content of a parameter value; the integer evaluation path uses this so an
-/// index-grade value never passes through a double
-[[nodiscard]] inline std::optional<std::int64_t> integerOf(const pmt::Value& value) noexcept {
-    if (const auto* v = value.get_if<std::int64_t>()) {
-        return *v;
-    }
-    if (const auto* v = value.get_if<std::uint64_t>()) {
-        return *v <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ? std::optional<std::int64_t>(static_cast<std::int64_t>(*v)) : std::nullopt;
-    }
-    if (const auto* v = value.get_if<std::int32_t>()) {
-        return static_cast<std::int64_t>(*v);
-    }
-    if (const auto* v = value.get_if<std::uint32_t>()) {
-        return static_cast<std::int64_t>(*v);
-    }
-    if (const auto* v = value.get_if<std::int16_t>()) {
-        return static_cast<std::int64_t>(*v);
-    }
-    if (const auto* v = value.get_if<std::uint16_t>()) {
-        return static_cast<std::int64_t>(*v);
-    }
-    if (const auto* v = value.get_if<std::int8_t>()) {
-        return static_cast<std::int64_t>(*v);
-    }
-    if (const auto* v = value.get_if<std::uint8_t>()) {
-        return static_cast<std::int64_t>(*v);
-    }
-    return std::nullopt;
+/// Returns the numeric content of a parameter value as `TNumber`, or nothing for a bool, a complex or a non-numeric
+/// value. An integral `TNumber` takes only an integer within its range and never converts through a double.
+template<typename TNumber>
+[[nodiscard]] inline std::optional<TNumber> numberOf(const pmt::Value& value) noexcept {
+    std::optional<TNumber> number;
+    pmt::ValueVisitor([&number]<typename TValue>(const TValue& held) {
+        if constexpr (std::is_arithmetic_v<TValue> && !std::is_same_v<TValue, bool>) {
+            if constexpr (std::is_floating_point_v<TNumber>) {
+                number = static_cast<TNumber>(held);
+            } else if constexpr (std::is_integral_v<TValue>) {
+                if (std::in_range<TNumber>(held)) {
+                    number = static_cast<TNumber>(held);
+                }
+            }
+        }
+    }).visit(value);
+    return number;
 }
 
 } // namespace detail
@@ -427,6 +402,85 @@ struct Parser {
     }
 }
 
+/// Runs the postfix program on a stack of `TNumber`; `evaluate` picks the type.
+template<typename TNumber>
+[[nodiscard]] inline std::expected<pmt::Value, gr::Error> evaluateAs(const Expression& expression, std::span<const pmt::Value> parameterValues) {
+    using enum Expression::OpKind;
+    const auto           overflows   = [&expression] { return std::unexpected(gr::Error(std::format("recipe_expression_conversion: '{}' overflows", printableEcho(expression.source)))); };
+    const auto           unsupported = [&expression] { return std::unexpected(gr::Error(std::format("recipe_expression_conversion: '{}' holds an operation integer evaluation does not support", printableEcho(expression.source)))); };
+    std::vector<TNumber> stack;
+    for (const Expression::Op& op : expression.ops) {
+        if constexpr (std::is_integral_v<TNumber>) {
+            // parseExpression never emits these in integer mode; a hand-built program is refused rather than truncated
+            if (op.kind == pushNumber || op.kind == divide) {
+                return unsupported();
+            }
+        }
+        switch (op.kind) {
+        case pushNumber: stack.push_back(static_cast<TNumber>(op.number)); break;
+        case pushInteger: stack.push_back(static_cast<TNumber>(op.integer)); break;
+        case pushParameter: {
+            const std::optional<TNumber> value = op.parameterIndex < parameterValues.size() ? numberOf<TNumber>(parameterValues[op.parameterIndex]) : std::nullopt;
+            if (!value.has_value()) {
+                return std::unexpected(gr::Error(std::format("recipe_expression_conversion: parameter #{} holds no numeric value for '{}'", op.parameterIndex, printableEcho(expression.source))));
+            }
+            stack.push_back(*value);
+            break;
+        }
+        case negate:
+            if constexpr (std::is_integral_v<TNumber>) {
+                if (stack.back() == std::numeric_limits<TNumber>::min()) {
+                    return overflows();
+                }
+            }
+            stack.back() = -stack.back();
+            break;
+        case clamp: {
+            const TNumber high = stack.back();
+            stack.pop_back();
+            const TNumber low = stack.back();
+            stack.pop_back();
+            // spelled against `<=` so a bound that arrived as a NaN is refused here rather than
+            // passing the value through untouched
+            if (!(low <= high)) {
+                return std::unexpected(gr::Error(std::format("recipe_expression_domain: clamp bounds {} and {} are not ordered low, high in '{}'", low, high, printableEcho(expression.source))));
+            }
+            stack.back() = std::clamp(stack.back(), low, high);
+            break;
+        }
+        case add:
+        case subtract:
+        case multiply:
+        case divide: {
+            const TNumber right = stack.back();
+            stack.pop_back();
+            TNumber& left = stack.back();
+            if constexpr (std::is_integral_v<TNumber>) {
+                // checked arithmetic: an overflowing expression is refused and never wraps
+                const std::optional<TNumber> result = checkedArithmetic(op.kind, left, right);
+                if (!result.has_value()) {
+                    return overflows();
+                }
+                left = *result;
+            } else {
+                left = op.kind == add ? left + right : op.kind == subtract ? left - right : op.kind == multiply ? left * right : left / right;
+            }
+            break;
+        }
+        default: return unsupported();
+        }
+        if constexpr (std::is_floating_point_v<TNumber>) {
+            if (!stack.empty() && !std::isfinite(stack.back())) {
+                return std::unexpected(gr::Error(std::format("recipe_expression_conversion: '{}' evaluated to a non-finite value", printableEcho(expression.source))));
+            }
+        }
+    }
+    if (stack.empty()) {
+        return std::unexpected(gr::Error(std::format("recipe_expression_parse: '{}' is empty", printableEcho(expression.source))));
+    }
+    return pmt::Value(stack.back());
+}
+
 } // namespace detail
 
 /// Parses the text after the '=' sentinel against the recipe's declarations.
@@ -447,111 +501,8 @@ struct Parser {
 /// Integer-mode expressions evaluate in int64 throughout; everything else in float64. A
 /// non-finite value at any step is refused, so a division by zero is refused even where a
 /// later operation would make the result finite.
-[[nodiscard]] inline std::expected<pmt::Value, gr::Error> evaluate(const Expression& expression, std::span<const pmt::Value> parameterValues) {
-    auto operandError = [&](std::size_t index) { return std::unexpected(gr::Error(std::format("recipe_expression_conversion: parameter #{} holds no numeric value for '{}'", index, detail::printableEcho(expression.source)))); };
-
-    if (expression.integerMode) {
-        std::vector<std::int64_t> stack;
-        for (const auto& op : expression.ops) {
-            switch (op.kind) {
-            case Expression::OpKind::pushInteger: stack.push_back(op.integer); break;
-            case Expression::OpKind::pushParameter: {
-                if (op.parameterIndex >= parameterValues.size()) {
-                    return operandError(op.parameterIndex);
-                }
-                const auto value = detail::integerOf(parameterValues[op.parameterIndex]);
-                if (!value.has_value()) {
-                    return operandError(op.parameterIndex);
-                }
-                stack.push_back(*value);
-                break;
-            }
-            case Expression::OpKind::negate:
-                if (stack.back() == std::numeric_limits<std::int64_t>::min()) {
-                    return std::unexpected(gr::Error(std::format("recipe_expression_conversion: '{}' overflows", detail::printableEcho(expression.source))));
-                }
-                stack.back() = -stack.back();
-                break;
-            case Expression::OpKind::clamp: {
-                const std::int64_t high = stack.back();
-                stack.pop_back();
-                const std::int64_t low = stack.back();
-                stack.pop_back();
-                if (low > high) {
-                    return std::unexpected(gr::Error(std::format("recipe_expression_domain: clamp bounds {} and {} are not ordered low, high in '{}'", low, high, detail::printableEcho(expression.source))));
-                }
-                stack.back() = std::clamp(stack.back(), low, high);
-                break;
-            }
-            case Expression::OpKind::add:
-            case Expression::OpKind::subtract:
-            case Expression::OpKind::multiply: {
-                const std::int64_t right = stack.back();
-                stack.pop_back();
-                std::int64_t& left = stack.back();
-                // checked arithmetic: an overflowing expression is refused and never wraps
-                const std::optional<std::int64_t> result = detail::checkedArithmetic(op.kind, left, right);
-                if (!result.has_value()) {
-                    return std::unexpected(gr::Error(std::format("recipe_expression_conversion: '{}' overflows", detail::printableEcho(expression.source))));
-                }
-                left = *result;
-                break;
-            }
-            default: return std::unexpected(gr::Error(std::format("recipe_expression_conversion: '{}' holds an operation integer evaluation does not support", detail::printableEcho(expression.source))));
-            }
-        }
-        if (stack.empty()) {
-            return std::unexpected(gr::Error(std::format("recipe_expression_parse: '{}' is empty", detail::printableEcho(expression.source))));
-        }
-        return pmt::Value(stack.back());
-    }
-
-    std::vector<double> stack;
-    for (const auto& op : expression.ops) {
-        switch (op.kind) {
-        case Expression::OpKind::pushNumber: stack.push_back(op.number); break;
-        case Expression::OpKind::pushInteger: stack.push_back(static_cast<double>(op.integer)); break;
-        case Expression::OpKind::pushParameter: {
-            if (op.parameterIndex >= parameterValues.size()) {
-                return operandError(op.parameterIndex);
-            }
-            const auto value = detail::doubleOf(parameterValues[op.parameterIndex]);
-            if (!value.has_value()) {
-                return operandError(op.parameterIndex);
-            }
-            stack.push_back(*value);
-            break;
-        }
-        case Expression::OpKind::negate: stack.back() = -stack.back(); break;
-        case Expression::OpKind::clamp: {
-            const double high = stack.back();
-            stack.pop_back();
-            const double low = stack.back();
-            stack.pop_back();
-            // spelled against `<=` so a bound that arrived as a NaN is refused here rather than
-            // passing the value through untouched
-            if (!(low <= high)) {
-                return std::unexpected(gr::Error(std::format("recipe_expression_domain: clamp bounds {} and {} are not ordered low, high in '{}'", low, high, detail::printableEcho(expression.source))));
-            }
-            stack.back() = std::clamp(stack.back(), low, high);
-            break;
-        }
-        default: {
-            const double right = stack.back();
-            stack.pop_back();
-            double& left = stack.back();
-            left         = op.kind == Expression::OpKind::add ? left + right : op.kind == Expression::OpKind::subtract ? left - right : op.kind == Expression::OpKind::multiply ? left * right : left / right;
-            break;
-        }
-        }
-        if (!stack.empty() && !std::isfinite(stack.back())) {
-            return std::unexpected(gr::Error(std::format("recipe_expression_conversion: '{}' evaluated to a non-finite value", detail::printableEcho(expression.source))));
-        }
-    }
-    if (stack.empty()) {
-        return std::unexpected(gr::Error(std::format("recipe_expression_parse: '{}' is empty", detail::printableEcho(expression.source))));
-    }
-    return pmt::Value(stack.back());
+[[nodiscard]] inline std::expected<pmt::Value, gr::Error> evaluate(const Expression& expression, std::span<const pmt::Value> parameterValues) { //
+    return expression.integerMode ? detail::evaluateAs<std::int64_t>(expression, parameterValues) : detail::evaluateAs<double>(expression, parameterValues);
 }
 
 namespace detail {
@@ -561,88 +512,33 @@ namespace detail {
 /// strings as a Tensor of Values.
 [[nodiscard]] inline bool vectorDefaultAgrees(std::string_view type, const pmt::Value& value) noexcept {
     const std::string_view element = type.substr(0UZ, type.size() - 2UZ);
-    if (element == "float64") {
-        return value.get_if<Tensor<double>>() != nullptr;
+    if (element == "string") {
+        return value.get_if<Tensor<pmt::Value>>() != nullptr;
     }
-    if (element == "float32") {
-        return value.get_if<Tensor<float>>() != nullptr;
-    }
-    if (element == "int64") {
-        return value.get_if<Tensor<std::int64_t>>() != nullptr;
-    }
-    if (element == "int32") {
-        return value.get_if<Tensor<std::int32_t>>() != nullptr;
-    }
-    if (element == "int16") {
-        return value.get_if<Tensor<std::int16_t>>() != nullptr;
-    }
-    if (element == "int8") {
-        return value.get_if<Tensor<std::int8_t>>() != nullptr;
-    }
-    if (element == "uint64") {
-        return value.get_if<Tensor<std::uint64_t>>() != nullptr;
-    }
-    if (element == "uint32") {
-        return value.get_if<Tensor<std::uint32_t>>() != nullptr;
-    }
-    if (element == "uint16") {
-        return value.get_if<Tensor<std::uint16_t>>() != nullptr;
-    }
-    if (element == "uint8") {
-        return value.get_if<Tensor<std::uint8_t>>() != nullptr;
-    }
-    if (element == "bool") {
-        return value.get_if<Tensor<bool>>() != nullptr;
-    }
-    return element == "string" && value.get_if<Tensor<pmt::Value>>() != nullptr;
+    return checkAsTypeOf(element, [&value]<typename T>() { return value.get_if<Tensor<T>>() != nullptr; });
 }
 
 /// True when `value` is a scalar the type word `type` can hold: an integral type takes an integer within its range, a
 /// floating type a finite number, `bool` a boolean and `string` a string. A `float32` takes a finite number no larger in
 /// magnitude than a float can hold, so a default, a supplied value, a live change and a list element all refuse 1e300.
 [[nodiscard]] inline bool scalarValueAgrees(std::string_view type, const pmt::Value& value) noexcept {
-    if (type == "bool") {
-        return value.get_if<bool>() != nullptr;
-    }
     if (type == "string") {
         return value.get_if<std::pmr::string>() != nullptr;
     }
-    if (type == "float32" || type == "float64") {
-        const std::optional<double> number = doubleOf(value);
-        if (!number.has_value() || !std::isfinite(*number)) {
-            return false;
-        }
-        return type == "float64" || std::abs(*number) <= static_cast<double>(std::numeric_limits<float>::max());
-    }
-    if (type == "uint64" && value.get_if<std::uint64_t>() != nullptr) {
-        return true;
-    }
-    const std::optional<std::int64_t> integer = integerOf(value);
-    if (!integer.has_value()) {
-        return false;
-    }
-    if (type == "int8") {
-        return std::in_range<std::int8_t>(*integer);
-    }
-    if (type == "int16") {
-        return std::in_range<std::int16_t>(*integer);
-    }
-    if (type == "int32") {
-        return std::in_range<std::int32_t>(*integer);
-    }
-    if (type == "int64") {
-        return true;
-    }
-    if (type == "uint8") {
-        return std::in_range<std::uint8_t>(*integer);
-    }
-    if (type == "uint16") {
-        return std::in_range<std::uint16_t>(*integer);
-    }
-    if (type == "uint32") {
-        return std::in_range<std::uint32_t>(*integer);
-    }
-    return type == "uint64" && *integer >= 0;
+    return checkAsTypeOf(type, [&value]<typename T>() {
+        bool agrees = false;
+        pmt::ValueVisitor([&agrees]<typename TValue>(const TValue& held) {
+            if constexpr (std::is_same_v<T, bool> || std::is_same_v<TValue, bool>) {
+                agrees = std::is_same_v<T, TValue>;
+            } else if constexpr (std::is_floating_point_v<T> && std::is_arithmetic_v<TValue>) {
+                const double number = static_cast<double>(held);
+                agrees              = std::isfinite(number) && std::abs(number) <= static_cast<double>(std::numeric_limits<T>::max());
+            } else if constexpr (std::is_integral_v<T> && std::is_integral_v<TValue>) {
+                agrees = std::in_range<T>(held);
+            }
+        }).visit(value);
+        return agrees;
+    });
 }
 
 /// True when `value` is a value of the type word `type`. A vector type takes a tensor of its element type, or a list
