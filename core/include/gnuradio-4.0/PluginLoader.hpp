@@ -649,14 +649,21 @@ public:
 
                 const auto [blockGenerationBefore, schedulerGenerationBefore] = registryGenerations();
                 SetAsideRegistrations registrations(reachableRegistries(_registry, gr::globalBlockRegistry()), reachableRegistries(_schedulerRegistry, gr::globalSchedulerRegistry()), gr::globalDeviceListingRegistry());
+                const auto            refuseOnSchedulerAbiMismatch = [&](PluginHandler& handler, std::string_view kind) {
+                    std::optional<std::string> mismatch = registrations.schedulerAbiMismatch();
+                    if (!mismatch.has_value()) {
+                        return false;
+                    }
+                    registrations.restore(false);
+                    std::string warning = std::format("warning: {} {} not loaded: {}", kind, fileString, *mismatch);
+                    std::println(stderr, "{}", warning);
+                    handler.refuse(std::move(*mismatch), std::move(warning));
+                    _failedPlugins[fileString] = handler.status();
+                    return true;
+                };
 
                 if (PluginHandler handler(fileString); handler) {
-                    if (std::optional<std::string> mismatch = registrations.schedulerAbiMismatch(); mismatch.has_value()) {
-                        registrations.restore(false);
-                        std::string warning = std::format("warning: plugin {} not loaded: {}", fileString, *mismatch);
-                        std::println(stderr, "{}", warning);
-                        handler.refuse(std::move(*mismatch), std::move(warning));
-                        _failedPlugins[fileString] = handler.status();
+                    if (refuseOnSchedulerAbiMismatch(handler, "plugin")) {
                         continue;
                     }
                     handler.keepMapped();
@@ -678,13 +685,7 @@ public:
                     const std::size_t schedulerRegistrations                    = schedulerGenerationAfter - schedulerGenerationBefore;
 
                     if (handler.isLoaded() && (blockRegistrations != 0UZ || schedulerRegistrations != 0UZ || registrations.offeredDeviceListing())) {
-                        if (std::optional<std::string> mismatch = registrations.schedulerAbiMismatch(); mismatch.has_value()) {
-                            registrations.restore(false);
-                            std::string warning = std::format("warning: library {} not loaded: {}", fileString, *mismatch);
-                            std::println(stderr, "{}", warning);
-                            handler.refuse(std::move(*mismatch), std::move(warning));
-                            _failedPlugins[fileString] = handler.status();
-                        } else {
+                        if (!refuseOnSchedulerAbiMismatch(handler, "library")) {
                             registrations.restore(true);
                             handler.keepMapped();
                             _blockLibraries.push_back({.file = fileString, .nBlockRegistrations = blockRegistrations, .nSchedulerRegistrations = schedulerRegistrations});
