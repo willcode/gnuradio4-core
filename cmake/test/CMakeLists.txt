@@ -23,8 +23,7 @@ set(GR_RULES_TEST_FORWARDED
     CMAKE_FIND_ROOT_PATH
     magic_enum_DIR
     ut_DIR
-    vir-simd_DIR
-    httplib_DIR)
+    vir-simd_DIR)
 set(GR_RULES_TEST_CACHE_TEXT "")
 foreach(_option ENABLE_TESTING ENABLE_EXAMPLES ENABLE_TOOLS)
   string(APPEND GR_RULES_TEST_CACHE_TEXT "set(${_option} OFF CACHE BOOL \"\")\n")

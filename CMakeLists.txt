@@ -513,16 +513,6 @@ if(ENABLE_TESTING)
   elseif(TARGET boost::ut AND NOT TARGET ut)
     add_library(ut ALIAS boost::ut)
   endif()
-
-  # only the HTTP asset test of a native build serves files; Emscripten builds fetch through the browser
-  if(NOT EMSCRIPTEN)
-    # cpp-httplib's version file accepts only its own minor version, so a version passed to find_package would pin
-    # 0.18.x (a package that sets no version is taken as it is)
-    find_package(httplib CONFIG REQUIRED)
-    if(httplib_VERSION AND httplib_VERSION VERSION_LESS 0.18.1)
-      message(FATAL_ERROR "cpp-httplib ${httplib_VERSION} was found, 0.18.1 or newer is required")
-    endif()
-  endif()
 endif()
 
 set(GR_HTTP_ENABLED FALSE)

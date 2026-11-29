@@ -60,11 +60,10 @@ Required libraries, found through their CMake package files:
 - magic_enum >= 0.9.3
 - vir-simd >= 0.4.4
 - Boost.UT >= 2.3.1, only when building tests and benchmarks
-- cpp-httplib >= 0.18.1, only when building tests natively
 
 Native package availability varies by distribution. The
 [gr-deps superbuild](https://github.com/gnuradio/gnuradio4-deps)
-builds all four into one prefix of your choosing; point CMake at it, or at any
+builds them into one prefix of your choosing; point CMake at it, or at any
 other install of them, with `CMAKE_PREFIX_PATH`. Cross builds that search a
 sysroot, such as Emscripten's, need the packages inside that sysroot or a root
 added through `CMAKE_FIND_ROOT_PATH`.
