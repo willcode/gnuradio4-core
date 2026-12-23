@@ -42,11 +42,10 @@
 #include <gnuradio-4.0/PluginLoader.hpp>
 #include <gnuradio-4.0/PmtTypeHelpers.hpp>
 #include <gnuradio-4.0/Runtime.hpp>
+#include <gnuradio-4.0/SchedulerRegistration.hpp>
 #include <gnuradio-4.0/YamlPmt.hpp>
 #include <gnuradio-4.0/config.hpp>
 #include <gnuradio-4.0/formatter/ValueFormatter.hpp>
-
-#include "ShippedSchedulers.hpp"
 
 namespace {
 
@@ -100,12 +99,14 @@ lists.)"
 #endif
                                     R"( A directory named twice is searched once.
 
-rungraph registers core's Simple scheduler under one key per execution policy:
-gr::scheduler::Simple<single_threaded> runs every block on one thread,
-gr::scheduler::Simple<multi_threaded> spreads the blocks over the threads of the processing pool,
-gr::scheduler::Simple<single_threaded_blocking> runs on one thread and sleeps while no block
-makes progress, and gr::scheduler::Simple<multi_threaded_blocking> spreads the blocks over the
-pool's threads, each of which sleeps while its own blocks make no progress.)"
+rungraph registers core's schedulers under ten keys, each naming a scheduler and an execution
+policy, as gr::scheduler::Simple<single_threaded> does. gr::scheduler::Simple calls the blocks in
+the order the graph file lists them, gr::scheduler::BreadthFirst and gr::scheduler::DepthFirst in
+the order a breadth-first and a depth-first walk from the sources reaches them, and then the
+blocks no source reaches. <single_threaded> runs every block on one thread, and <multi_threaded>
+spreads the blocks over the threads of the processing pool. <single_threaded_blocking>, which Simple alone takes, runs on one thread and sleeps while
+no block makes progress. <multi_threaded_blocking> spreads the blocks over the pool's threads,
+each of which sleeps while its own blocks make no progress.)"
 #ifdef INTERNAL_ENABLE_BLOCK_PLUGINS
                                     R"( A plugin or a block
 library in the searched directories may register more, and grinfo schedulers lists them all. A
@@ -128,8 +129,8 @@ parameter value is read, so a type tag applies: -s timeout_ms=50,
 -s 'shift.frequency_shift=!!float32 -100000'. One --set carries one setting, and a value that
 holds a second key is refused. The last --set of a key wins.
 
-The scheduler setting max_work_items bounds the samples of each block's call on the Simple
-schedulers: the input samples of a block that has inputs, the output samples of a source.
+The scheduler setting max_work_items bounds the samples of each block's call on each of
+core's schedulers: the input samples of a block that has inputs, the output samples of a source.
 -s max_work_items=1 and -s max_work_items=7 run one graph at two call sizes. The bound does not
 hold for every call. An Async port takes every sample available, whatever the bound. A port's
 min_samples and a block's input_chunk_size raise a call to that many samples. A block with a
@@ -838,9 +839,9 @@ int runGraph(int argc, const char* const* argv) {
         return 2;
     }
 
-    // registers the program's own schedulers before the loader runs. A library the loader opens can then replace one
-    // under the same key.
-    gr::detail::registerShippedSchedulers();
+    // registers core's schedulers before the loader runs. The first registration of a key at a version holds it. A block
+    // library replaces one of these only by registering its key at a newer version.
+    std::ignore                                = gr::registerBuiltinSchedulers();
     const std::vector<std::string> directories = searchDirectories(options.pluginDirectories);
     std::vector<std::string>       keysBefore  = gr::globalBlockRegistry().keys();
     std::ranges::sort(keysBefore);

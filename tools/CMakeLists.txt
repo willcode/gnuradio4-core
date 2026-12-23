@@ -16,15 +16,12 @@ list(APPEND GR_TOOLS_INSTALL_RPATH ${CMAKE_INSTALL_RPATH})
 
 # rungraph's body, as a library: gr::tools::runGraph takes main's arguments and returns the exit status. It builds its
 # graph by name, which needs the registry, and is built only with it. A program that links its block families instead of
-# loading plugins, as under Emscripten, calls it from its own main. Its source includes core's internal
-# ShippedSchedulers.hpp through a private include directory. The installed RunGraph.hpp does not include it, and a
-# consumer needs no path into core/src.
+# loading plugins, as under Emscripten, calls it from its own main.
 if(GR_ENABLE_BLOCK_REGISTRY)
   add_library(gnuradio-rungraph STATIC RunGraph.cpp)
   add_library(gnuradio4::gnuradio-rungraph ALIAS gnuradio-rungraph)
   target_include_directories(gnuradio-rungraph PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                                                       $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-  target_include_directories(gnuradio-rungraph PRIVATE ${PROJECT_SOURCE_DIR}/core/src)
   target_link_libraries(gnuradio-rungraph PUBLIC gnuradio-options gnuradio-core gnuradio-blocklib-core)
   # where this installation puts its plugins, which the tool searches whatever the caller and the environment name
   target_compile_definitions(gnuradio-rungraph

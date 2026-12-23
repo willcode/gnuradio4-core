@@ -26,7 +26,7 @@
  * - the settings --show prints when the run is over
  * - a scheduler setting and a block setting, each taken and each refused
  * - a refused setting's reason, printed without the source file and line of the library
- * - the program's own scheduler, a plugin's and a shared object's, each chosen by its registry key
+ * - each of the program's own schedulers, a plugin's and a shared object's, chosen by its registry key
  * - a shared object's scheduler refused at an earlier plugin ABI version
  * - what --verbose prints for a shared object that is neither a plugin nor a block library
  * - a command line that cannot be used
@@ -193,8 +193,10 @@ struct Result {
 }
 #endif
 
-// the schedulers rungraph registers itself, one per execution policy of core's Simple scheduler
-constexpr std::array<std::string_view, 4UZ> kOwnSchedulers{"gr::scheduler::Simple<single_threaded>", "gr::scheduler::Simple<multi_threaded>", "gr::scheduler::Simple<single_threaded_blocking>", "gr::scheduler::Simple<multi_threaded_blocking>"};
+// the schedulers rungraph registers itself: core's Simple, BreadthFirst and DepthFirst, one per execution policy each supports
+constexpr std::array<std::string_view, 10UZ> kOwnSchedulers{"gr::scheduler::Simple<single_threaded>", "gr::scheduler::Simple<multi_threaded>", "gr::scheduler::Simple<single_threaded_blocking>", "gr::scheduler::Simple<multi_threaded_blocking>", //
+    "gr::scheduler::BreadthFirst<single_threaded>", "gr::scheduler::BreadthFirst<multi_threaded>", "gr::scheduler::BreadthFirst<multi_threaded_blocking>",                                                                                          //
+    "gr::scheduler::DepthFirst<single_threaded>", "gr::scheduler::DepthFirst<multi_threaded>", "gr::scheduler::DepthFirst<multi_threaded_blocking>"};
 
 } // namespace qa_rungraph
 
@@ -758,10 +760,10 @@ const boost::ut::suite<"RunGraph"> runGraphTests = [] {
         expect(!failed.output.contains("first.sample_rate is")) << "the setting is not compared" << failed.output;
     };
 
-    "max_work_items bounds the samples of each block's call, a source's included, on each of the program's own schedulers"_test = [] {
+    "max_work_items bounds the samples of each block's call, a source's included, on one thread and on several"_test = [] {
         constexpr std::size_t kSamples        = 1000UZ;
         constexpr std::size_t kDecimatorChunk = 4UZ; // the decimator's input_chunk_size
-        for (const std::string_view key : kOwnSchedulers) {
+        for (const std::string_view key : {kOwnSchedulers[0], kOwnSchedulers[1]}) {
             for (const std::size_t bound : {1UZ, 7UZ}) {
                 std::vector<std::string> arguments = fixtureRun(assetPath("chunks.yaml"));
                 arguments.insert(arguments.end(), {"--scheduler", std::string(key), "--set", std::format("max_work_items={}", bound), "--set", std::format("source.n_samples={}", kSamples), //

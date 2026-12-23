@@ -2,8 +2,8 @@
 //
 // No block name is built in: the registry linked into this program, the libraries the plugin loader opens and a
 // default-constructed instance of each registered key are the only sources, so a framework that gains a block
-// reports it here without this program being rebuilt. The one exception is core's `Simple` scheduler, which this
-// program registers itself under one key per execution policy.
+// reports it here without this program being rebuilt. The one exception is core's own schedulers, which this program
+// registers itself under their ten keys.
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE // dladdr, which names the file a block's type information was loaded from
@@ -104,9 +104,10 @@ searched. A directory named twice is searched once.
 gr::blocks::basic::Convert<int16, float32>, or a name without them,
 gr::blocks::basic::Convert or Convert, which selects every instantiation of it.
 
-grinfo registers the schedulers rungraph takes: core's Simple, BreadthFirst
-and DepthFirst schedulers, under one key per execution policy. schedulers then
-lists every key rungraph --scheduler takes from the same directories.
+grinfo registers core's Simple, BreadthFirst and DepthFirst schedulers under ten
+keys, one per execution policy each supports, as rungraph does. schedulers lists
+these and the keys of the libraries found, which are the keys rungraph
+--scheduler takes from the same directories.
 
 A block is reported once however many instantiations it has: their type
 parameters are listed together, and a port or a setting is written in terms of

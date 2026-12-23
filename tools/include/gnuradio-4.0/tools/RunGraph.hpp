@@ -10,8 +10,8 @@ namespace gr::tools {
  * options are those `rungraph --help` lists. The return value is the exit status: 0 for a run that met what it was asked to, 1 for a graph that could not be
  * read, loaded or run or a check that failed, 2 for a command line, scheduler or scheduler setting that could not be used.
  *
- * It registers core's `Simple` scheduler under its four keys before it searches the plugin directories. The graph's
- * blocks come from the block registry and from the plugins of those directories. A program built without the plugin
+ * It registers core's `Simple`, `BreadthFirst` and `DepthFirst` schedulers under their ten keys before it searches the
+ * plugin directories. The graph's blocks come from the block registry and from the plugins of those directories. A program built without the plugin
  * system links its block libraries and calls each library's generated initializer with `gr::globalBlockRegistry()`
  * before this call, such as `gr::blocklib::initMyBlocks(gr::globalBlockRegistry())`. The call registers the blocks and
  * keeps a static library's objects in the link.
