@@ -878,6 +878,7 @@ public:
     [[nodiscard]] std::size_t n_readers() const { return gr::atomic_ref(_sharedBufferPtr->_reader_count).load_acquire(); }
     [[nodiscard]] bool        isMmapAllocated() const noexcept { return _sharedBufferPtr->_isMmapAllocated; }
     [[nodiscard]] bool        isHostAccessible() const noexcept { return _sharedBufferPtr->_isHostAccessible; }
+    [[nodiscard]] const void* ring() const noexcept { return _sharedBufferPtr.get(); } // the same for every copy of the buffer, its writers and its readers
     [[nodiscard]] const auto& claim_strategy() { return _sharedBufferPtr->_claimStrategy; }
     [[nodiscard]] const auto& wait_strategy() { return _sharedBufferPtr->_claimStrategy._wait_strategy; }
     [[nodiscard]] const auto& cursor_sequence() { return _sharedBufferPtr->_claimStrategy._publishCursor; }

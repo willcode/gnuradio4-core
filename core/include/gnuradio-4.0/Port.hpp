@@ -1022,6 +1022,15 @@ public:
         }
     }
 
+    /// identifies the stream ring; nullptr without one, or with a buffer type that names no ring
+    [[nodiscard]] constexpr const void* ring() const noexcept {
+        if constexpr (requires { _ioHandler->buffer().ring(); }) {
+            return hasRings() ? _ioHandler->buffer().ring() : nullptr;
+        } else {
+            return nullptr;
+        }
+    }
+
     [[nodiscard]] std::any defaultValue() const noexcept { return default_value; }
 
     [[nodiscard]] bool setDefaultValue(const std::any& newDefault) {
@@ -1167,6 +1176,9 @@ public:
         std::lock_guard lock(_ringsMutex);
         if constexpr (kIsInput) {
             countUnreadTagsAsDropped();
+            if constexpr (kPortType == PortType::MESSAGE) { // the messages this input had not read are lost with its reader
+                gr::message::droppedMessageCount().fetch_add(_ioHandler->available(), std::memory_order_relaxed);
+            }
         }
         _hasRings.store(false, std::memory_order_relaxed);
         _ioHandler.reset();
@@ -1389,8 +1401,9 @@ private:
     // A wrapper compiled without the interface offers no handlers.
     struct GNURADIO_EXPORT HandlerAccess {
         virtual ~HandlerAccess();
-        [[nodiscard]] virtual Handlers handlers() noexcept               = 0;
-        [[nodiscard]] virtual bool     isHostAccessible() const noexcept = 0; // of the ring that the stream handler holds
+        [[nodiscard]] virtual Handlers    handlers() noexcept               = 0;
+        [[nodiscard]] virtual bool        isHostAccessible() const noexcept = 0; // of the ring that the stream handler holds
+        [[nodiscard]] virtual const void* ring() const noexcept             = 0; // the ring that the stream handler holds
     };
 
     [[nodiscard]] Handlers handlers() noexcept {
@@ -1426,6 +1439,14 @@ private:
                 return _value.isHostAccessible();
             } else {
                 return true;
+            }
+        }
+
+        [[nodiscard]] const void* ring() const noexcept override {
+            if constexpr (requires { _value.ring(); }) {
+                return _value.ring();
+            } else {
+                return nullptr;
             }
         }
 
@@ -1596,6 +1617,16 @@ public:
     [[nodiscard]] std::size_t nReaders() const { return _accessor->nReaders(); }
     [[nodiscard]] std::size_t nWriters() const { return _accessor->nWriters(); }
     [[nodiscard]] std::size_t bufferSize() const { return _accessor->bufferSize(); }
+
+    /// true when this input reads the ring that the given output writes. Two connected ports whose buffer type names no
+    /// ring count as reading and writing one
+    [[nodiscard]] bool readsFrom(const DynamicPort& output) const noexcept {
+        const auto ringOf = [](const DynamicPort& port) {
+            const auto* access = dynamic_cast<const HandlerAccess*>(port._accessor.get());
+            return access != nullptr ? access->ring() : nullptr;
+        };
+        return isConnected() && output.isConnected() && ringOf(*this) == ringOf(output);
+    }
 
     /// false when the port's stream ring is in memory that the host may not access
     [[nodiscard]] bool isHostAccessible() const noexcept {
